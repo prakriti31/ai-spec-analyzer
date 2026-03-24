@@ -1,0 +1,98 @@
+;;"TECHNICAL SPECIFICATION FOR 
+FLOW CONTROL VALVE";;;;;;;Project N°:;B007E.00649
+;;;;;;;;;Doc  N°:;TS-425.NG-FCV
+;;;;;;;;;Revision:; A
+;;;;;;;;;Date:;25/04/21
+GENERAL SPECIFICATION;;;;;;;;;;
+General Description:;;This specification covers the supply of linear control valves for modulating service, complete with smart electro-pneumatic positioner, for process control applications. The supplier shall furnish all equipment as per this document, ensuring full compliance with performance, safety, and integration requirements.;;;;;;;;
+;;;;;;;;;;
+;;;;;;;;;;
+Application:;;For use in fuel gas control applications in industrial combustion systems such as furnaces, ovens, and gas trains.;;;;;;;;
+;;;;;;;;;;
+;;;;;;;;;;
+ Performance Requirements:;;"Shutoff Class: Refer to Valve Characteristics
+
+Positioning Accuracy: ±1% or better
+
+Repeatability: ±0.5% of full stroke
+
+Leakage: Must meet class rating and suitable for fuel gas use
+
+Control Resolution: Fine positioning over full travel range
+
+Inherent Flow Characteristic: Linear
+
+Rangeability: 50:1 minimum
+
+Cv Rating: Vendor to size per application";;;;;;;;
+;;;;;;;;;;
+;;;;;;;;;;
+Mechanical Requirements:;;"Valve Type: Globe-style control valve (preferred for linear control)
+
+Valve Size: Vendor to size per application; Refer to Valve Characteristics flow requirements
+
+Body Rating: Refer to Valve Characteristics
+
+End Connections: Refer to Valve Characteristics
+
+Body Material: Vendor to select based on fluid & temperature per application, suitable for natural gas
+
+Trim Material: Vendor to select based on fluid & temperature per application, suitable for natural gas
+
+Seat Type: Vendor to select based (based on shutoff class requirements)
+
+Flow Direction: Indicated by casting and tag";;;;;;;;
+;;;;;;;;;;
+;;;;;;;;;;
+Electrical Requirements:;;"Type: Smart electro-pneumatic positioner
+
+Input Signal: 4–20 mA analog
+
+Position Switch Feedback: Refer to Valve Characteristics
+
+Communication Protocol: HART (standard)
+
+Display: Local LCD display with keypad or pushbutton configuration
+
+Diagnostics: Built-in diagnostics, auto-calibration, valve signature capability
+
+Ambient Temperature: –0°C to +60°C ";;;;;;;;
+;;;;;;;;;;
+;;;;;;;;;;
+Documentation & Certifications:;;"
+ - IOM (Installation, Operation & Maintenance) manual
+  
+ - Actuator and positioner manuals
+
+ - Material certifications upon request (e.g., for wetted parts)
+
+ - FM, or UL listed components for fuel gas use where applicable
+
+ - Valve sizing and Cv calculation sheet
+
+ - Certificate of compliance (FM/CSA/UL as applicable)
+
+ - Factory test report 
+
+ - Certificate of origin (if requested)
+
+ - Compliance with relevant OSHA and ANSI standards where applicable
+
+ - Manufacturer's datasheet and dimensional drawing
+
+
+
+
+
+
+
+";;;;;;;;
+;;;;;;;;;;
+;;;;;;;;;;
+Vendor Requirements:;;" - Warranty: Minimum 12 months from delivery
+
+ - Vendor must confirm compatibility with fluid and system pressure
+
+ - Lead time and availability to be specified in quotation";;;;;;;;
+;;;;;;;;;;
+;;;;;;;;;;

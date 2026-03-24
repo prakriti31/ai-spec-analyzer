@@ -1,0 +1,49 @@
+;;"TECHNICAL SPECIFICATION FOR 
+FLOW CONTROL VALVE";;;;;;;;;Project N°:;B007E.00649
+;;;;;;;;;;;Doc  N°:;TS-425.NG-FCV
+;;;;;;;;;;;Revision:; A
+;;;;;;;;;;;Date:;25/04/21
+1;Fluid;Natural Gas;;Application;Gas Flow Control, Combustion Burner System;;;;;;;
+2;Fluid Type;Gas;;;;;;;;;;
+Service Conditions;;;;;;;;Actuator;;;;
+;;Units;Minimal;Normal;Maximum;Shutoff;;30;Spring Action;Pneumatic: Spring & Diaphragm, Single Acting;;
+3; Flow Rate;Nm3/h;35,8;358;394;;;31;Application;Modulation;;
+4;Inlet Pressure (P1);mbar (G);;60;;TBD;;32;Failure Action;Closed;;
+5;Max Pressure Drop;mbar (G);By Vendor;By Vendor;By Vendor;TBD;;33;Mechanical Stops;Adjustable End Stop;;
+6;Media Temperature;°C;20;30;40;;;34;Mfg.;{Fill in After Purchased};;
+7;Ambient Temperature;°C;0;35;50;;;35;Model.;{Fill in After Purchased};;
+8;Density;kg/m3;TBD;TBD;TBD;;;Actuator Media;;;;
+9;Valve Noise  Limit;dB(A) at 1m;85;85;85;;;36;Media;Compressed Air;;
+10;Flow Coefficient;CV;By Vendor;By Vendor;By Vendor;;;37;Min Pres.;5;BAR (G);
+Pipe Line;;;;;;;;38;Max Pres.;7;BAR (G);
+11;Line Size Upstream;DN;100;Schedule;40;;;39;Accessories;Filter & Regulator w/Gauge;;
+12;Line Size Downstream;DN;100;Schedule;40;;;Positioner;;;;
+13;Insulation Thickness;mm;0;;;;;40;Input Signal;4-20mA;;
+Valve Body;;;;;;;;41;On Increasing Signal;Valve opens 0 - 100%;;
+14;Type;Linear Globe;;Max Pres.;;BAR (G);;42;Accessories 1;Position Switch;;
+15;Size;By Vendor;;ANSI;150;;;43;Accessories 2; None;;
+16;End Connection In;Flanged - Raised Face;;Max Temp.;;°C;;44;Accessories 3; None;;
+17;End Connection Out;Flanged - Raised Face;;Mfg.;{Fill in After Purchased};;;45;Accessories 4; None;;
+18;Body Material;TBD By Vendor;;Model.;{Fill in After Purchased};;;46;Mfg.;{Fill in After Purchased};;
+19;Flow Direction;Horizontal;;;;;;47;Model.;{Fill in After Purchased};;
+Bonnet;;;;;;;;Switches;;;;
+20;Type;TBD By Vendor;;;;;;48;Type;;;
+21;Packing Material;TBD By Vendor;;;;;;49;Contact;;;
+22;Packing Type;TBD By Vendor;;;;;;50;Actuation Points;;;
+Trim;;;;;;;;51;Mfg.;{Fill in After Purchased};;
+23;Plug / Ball / Disk Material;TBD By Vendor;;Characteristic;Linear;;;52;Model.;{Fill in After Purchased};;
+24;Cage Guide Material;TBD By Vendor;;Seat Material;TBD By Vendor;;;Solenoid;;;;
+25;ANSI/ FCI Leak Class;III;;Stem Material;TBD By Vendor;;;53;Type;N/A;;
+Notes:;;;;;;;;54;To Vent Actuator;N/A;;
+26;Valve, actuator, and positioner to be assembled and tested by Supplier. Testing to be performed according to the Class of each valve as per ANSI/FCI 70-2.;;;;;;;55;Voltage;N/A;;
+;;;;;;;;56;Mfg.;N/A;;
+;;;;;;;;57;Model.;N/A;;
+;;;;;;;;Diagram;;;;
+27;;;;;;;;58;P&ID Symbol;;;
+28;;;;;;;;;;;;
+;;;;;;;;;;;;
+;;;;;;;;;;;;
+;;;;;;;;;;;;
+;;;;;;;;;;;;
+;;;;;;;;;;;;
+;;;;;;;;;;;;
