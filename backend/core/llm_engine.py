@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 from typing import List, Dict, Optional
 from difflib import SequenceMatcher
 import json
+import os
 import re
 
 
@@ -22,19 +23,45 @@ class ExtractedDoc(BaseModel):
 # LLM Configuration
 # -----------------------------------------------------------------------
 
-# ── Model choice for CPU-only (64 GB RAM) ───────────────────────────────
-# llama3.1:8b  ~5 GB RAM  — fastest, great for structured CSV extraction
-# mistral:7b   ~4 GB RAM  — also excellent, slightly more instruction-following
-# llama3:70b-q4_0  ~38 GB RAM  — only if you need max accuracy and can wait
-MODEL = "llama3.1:8b"
+# -----------------------------------------------------------------------
+# Central Configuration — edit here, nowhere else
+# -----------------------------------------------------------------------
+
+# Ollama model to use.
+# Options (uncomment the one you want):
+#   "llama3.1:8b"        ~5 GB RAM  — fastest, recommended for CPU
+#   "mistral:7b"         ~4 GB RAM  — also great for structured extraction
+#   "llama3:70b-instruct-q4_0"  ~38 GB RAM  — highest accuracy, slowest
+MODEL = os.environ.get("AUDITOR_MODEL", "llama3.1:8b")
+
+# Context window size. 8192 comfortably fits most CSVs.
+# Increase to 16384 if your documents are very long.
+NUM_CTX = int(os.environ.get("AUDITOR_NUM_CTX", 8192))
+
+# Max tokens the model will generate per response.
+NUM_PREDICT = int(os.environ.get("AUDITOR_NUM_PREDICT", 4096))
+
+# CPU threads. Set to your physical core count (or slightly below).
+# Detected automatically from os.cpu_count() if not overridden.
+NUM_THREAD = int(os.environ.get("AUDITOR_NUM_THREAD", max(1, (os.cpu_count() or 4) - 1)))
+
+# Fuzzy matching threshold for parameter name normalisation (0–1).
+# Lower = more aggressive merging; raise if unrelated params are being merged.
+FUZZY_THRESHOLD = float(os.environ.get("AUDITOR_FUZZY_THRESHOLD", 0.82))
+
+# Minimum similarity score for the per-cell fuzzy fallback lookup (0–1).
+FUZZY_CELL_MIN = float(os.environ.get("AUDITOR_FUZZY_CELL_MIN", 0.75))
+
+# Number of extraction retries per document before giving up.
+EXTRACT_RETRIES = int(os.environ.get("AUDITOR_EXTRACT_RETRIES", 3))
 
 llm = OllamaLLM(
     model=MODEL,
     format="json",
     temperature=0,
-    num_ctx=8192,       # CSVs rarely exceed 2-3k tokens; 8192 is plenty and 4x faster to load
-    num_predict=4096,   # extraction responses are bounded; avoids runaway generation
-    num_thread=8,       # use 8 CPU threads — tune up/down based on your core count
+    num_ctx=NUM_CTX,
+    num_predict=NUM_PREDICT,
+    num_thread=NUM_THREAD,
 )
 
 extract_parser = JsonOutputParser(pydantic_object=ExtractedDoc)
@@ -178,7 +205,7 @@ def parse_json_safely(raw) -> Optional[dict]:
 # Extraction with Retry
 # -----------------------------------------------------------------------
 
-def extract_parameters(doc: dict, retries: int = 3) -> List[Dict[str, str]]:
+def extract_parameters(doc: dict, retries: int = EXTRACT_RETRIES) -> List[Dict[str, str]]:
     """
     Run the extraction prompt on a single document.
     Returns a list of {"name": ..., "value": ...} dicts.
@@ -234,7 +261,7 @@ def string_similarity(a: str, b: str) -> float:
 
 def normalize_parameter_names(
     all_names: List[str],
-    threshold: float = 0.82,
+    threshold: float = FUZZY_THRESHOLD,
 ) -> Dict[str, str]:
     """
     Groups similar parameter names and returns a mapping:
@@ -267,6 +294,130 @@ def normalize_parameter_names(
 
 
 # -----------------------------------------------------------------------
+# Notes Generator (pure Python — no LLM needed)
+# -----------------------------------------------------------------------
+
+def _extract_number(text: str) -> Optional[float]:
+    """Pull the first numeric value out of a string, e.g. '12.5 V' → 12.5"""
+    m = re.search(r"[-+]?\d+(?:[.,]\d+)?", text.replace(",", "."))
+    return float(m.group().replace(",", ".")) if m else None
+
+
+def generate_notes(
+    row: Dict[str, str],
+    spec_files: List[str],
+    offer_files: List[str],
+) -> str:
+    """
+    Produce a concise audit note for a single parameter row.
+
+    Handles three modes:
+      A) Spec vs Offer comparison  (both sides populated)
+      B) Spec-only or Offer-only   (only one side uploaded — compare across all files)
+      C) No files at all           (should not normally occur)
+    """
+    spec_vals  = {f: row.get(f, "—") for f in spec_files}
+    offer_vals = {f: row.get(f, "—") for f in offer_files}
+
+    present_specs  = {f: v for f, v in spec_vals.items()  if v != "—"}
+    present_offers = {f: v for f, v in offer_vals.items() if v != "—"}
+    missing_offers = [f for f in offer_files if row.get(f, "—") == "—"]
+    missing_specs  = [f for f in spec_files  if row.get(f, "—") == "—"]
+
+    # ── MODE B: Only one side uploaded — do a peer comparison ────────────
+    # This covers the case where all files were put in the same bucket
+    # (all specs, or all offers) so we compare them all against each other.
+    if not offer_files or not spec_files:
+        all_files  = spec_files + offer_files
+        all_vals   = {f: row.get(f, "—") for f in all_files}
+        present    = {f: v for f, v in all_vals.items() if v != "—"}
+        missing    = [f for f, v in all_vals.items()    if v == "—"]
+
+        if not present:
+            return "⚠️ Not present in any file"
+
+        unique_vals = list(dict.fromkeys(v.lower().strip() for v in present.values()))
+
+        if missing:
+            missing_str = ", ".join(missing)
+            if len(unique_vals) == 1:
+                return f"⚠️ Missing in: {missing_str}"
+            else:
+                diffs = " | ".join(f"{f}: {v}" for f, v in present.items())
+                return f"❌ Values differ — {diffs} | Missing: {missing_str}"
+
+        if len(unique_vals) == 1:
+            return "✅ Identical across all files"
+
+        # Values differ across files
+        diffs = " | ".join(f"{f}: {v}" for f, v in present.items())
+        return f"❌ Values differ — {diffs}"
+
+    # ── MODE A: Spec vs Offer comparison ─────────────────────────────────
+
+    # 1. Nothing anywhere
+    if not present_specs and not present_offers:
+        return "⚠️ Not documented in any file"
+
+    # 2. No spec value — parameter comes only from offers
+    if not present_specs:
+        offered_by = ", ".join(present_offers.keys())
+        return f"ℹ️ Not in spec — offered by: {offered_by}"
+
+    # Reference value = first non-dash spec value
+    ref_val = next(iter(present_specs.values()))
+    ref_num = _extract_number(ref_val)
+
+    notes: List[str] = []
+
+    # 3. All offers missing
+    if not present_offers:
+        all_missing = ", ".join(missing_offers)
+        return f"⚠️ Spec: {ref_val} | Not provided by: {all_missing}"
+
+    # 4. Some offers missing
+    if missing_offers:
+        notes.append(f"⚠️ Missing in: {', '.join(missing_offers)}")
+
+    # 5. Some spec files missing their value
+    if missing_specs:
+        notes.append(f"ℹ️ Spec gap in: {', '.join(missing_specs)}")
+
+    # 6 & 7. Compare each offer against the spec reference
+    mismatches: List[str] = []
+    numeric_diffs: List[float] = []
+
+    for fname, oval in present_offers.items():
+        if oval.lower().strip() == ref_val.lower().strip():
+            continue  # exact match — no complaint
+
+        mismatches.append(f"{fname}: '{oval}'")
+
+        if ref_num is not None:
+            onum = _extract_number(oval)
+            if onum is not None:
+                numeric_diffs.append(onum - ref_num)
+
+    if mismatches:
+        direction = ""
+        if numeric_diffs and len(numeric_diffs) == len(present_offers):
+            if all(d > 0 for d in numeric_diffs):
+                direction = " (all offers exceed spec)"
+            elif all(d < 0 for d in numeric_diffs):
+                direction = " (all offers below spec)"
+        notes.append(
+            f"❌ Mismatch — spec: '{ref_val}' | "
+            + " | ".join(mismatches)
+            + direction
+        )
+    elif not notes:
+        # All present offers matched and nothing is missing
+        return "✅ All offers compliant"
+
+    return " | ".join(notes)
+
+
+# -----------------------------------------------------------------------
 # Table Builder (pure Python — guaranteed complete)
 # -----------------------------------------------------------------------
 
@@ -274,6 +425,8 @@ def build_comparison_table(
     extracted_data: Dict[str, List[Dict[str, str]]],
     name_mapping: Dict[str, str],
     all_docs: List[dict],
+    spec_files: List[str],
+    offer_files: List[str],
 ) -> tuple:
     """
     Returns (columns, rows).
@@ -283,7 +436,7 @@ def build_comparison_table(
     file_names = [d["filename"] for d in all_docs]
 
     # Collect canonical params in stable insertion order
-    canonical_seen: set       = set()
+    canonical_seen: set        = set()
     canonical_params: List[str] = []
 
     for doc in all_docs:
@@ -315,7 +468,7 @@ def build_comparison_table(
 
             # Pass 2: fuzzy fallback
             if value == "—":
-                best_score = 0.75
+                best_score = FUZZY_CELL_MIN
                 for p in params:
                     score = string_similarity(p["name"], canonical)
                     if score > best_score:
@@ -325,7 +478,8 @@ def build_comparison_table(
 
             row[filename] = value
 
-        row["Notes"] = ""
+        # ── Auto-populate Notes ──────────────────────────────────────────
+        row["Notes"] = generate_notes(row, spec_files, offer_files)
         rows.append(row)
 
     return columns, rows
@@ -416,7 +570,7 @@ def analyze_specifications(
                 all_names_ordered.append(n)
                 seen_lower.add(n.lower())
 
-    name_mapping     = normalize_parameter_names(all_names_ordered, threshold=0.82)
+    name_mapping     = normalize_parameter_names(all_names_ordered)
     unique_canonical = len({v for v in name_mapping.values()})
     print(
         f"✅ Stage 2 complete. "
@@ -428,7 +582,11 @@ def analyze_specifications(
     print("STAGE 3: Building comparison table (pure Python)")
     print("=" * 60)
 
-    columns, rows = build_comparison_table(extracted_data, name_mapping, all_docs)
+    spec_files  = [d["filename"] for d in specs]
+    offer_files = [d["filename"] for d in offers]
+    columns, rows = build_comparison_table(
+        extracted_data, name_mapping, all_docs, spec_files, offer_files
+    )
     print(f"✅ Stage 3 complete. Table: {len(rows)} rows × {len(columns)} columns")
 
     # ── Stage 4: Conclusion ──────────────────────────────────────────────
