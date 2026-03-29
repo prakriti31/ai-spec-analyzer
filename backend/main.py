@@ -1,60 +1,84 @@
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 from typing import List
+import base64
 import os
-import shutil
 
 from core.document_parser import parse_document
 from core.llm_engine import analyze_specifications
 
-app = FastAPI(title="AI Spec Analyzer API")
+# Ensure uploads directory exists on startup
+os.makedirs("uploads", exist_ok=True)
+
+app = FastAPI(title="Technical Auditor API")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"], 
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-UPLOAD_DIR = "uploads"
-os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+class FileData(BaseModel):
+    name: str
+    content: str  # Base64-encoded file bytes
+
+
+class AnalyzeRequest(BaseModel):
+    specs: List[FileData]
+    offers: List[FileData]
+
+
+def decode_and_parse(file_list: List[FileData]) -> List[dict]:
+    """
+    Decode base64 files, write them to disk, parse to plaintext.
+    Returns list of {"filename": str, "content": str}.
+    """
+    results = []
+    for item in file_list:
+        try:
+            file_bytes = base64.b64decode(item.content)
+            file_path = os.path.join("uploads", item.name)
+
+            with open(file_path, "wb") as f:
+                f.write(file_bytes)
+
+            text = parse_document(file_path)
+
+            if not text or not text.strip():
+                print(f"⚠️  Empty content after parsing: {item.name}")
+                continue
+
+            print(f"✅ Parsed: {item.name}  ({len(text):,} chars)")
+            results.append({"filename": item.name, "content": text})
+
+        except Exception as e:
+            print(f"❌ Failed to process {item.name}: {e}")
+
+    return results
+
 
 @app.post("/api/analyze")
-async def analyze_documents(
-    # FIX: Use default=[] so FastAPI doesn't panic if the field is missing
-    specs: List[UploadFile] = File(default=[]),
-    offers: List[UploadFile] = File(default=[])
-):
-    # Failsafe if the frontend somehow bypasses validation
-    if not specs and not offers:
-        raise HTTPException(status_code=400, detail="Must provide at least one document.")
+async def analyze_documents(request: AnalyzeRequest):
+    if not request.specs and not request.offers:
+        raise HTTPException(status_code=400, detail="No files provided.")
 
-    try:
-        parsed_specs = []
-        parsed_offers = []
+    parsed_specs = decode_and_parse(request.specs)
+    parsed_offers = decode_and_parse(request.offers)
 
-        # Only process specs if they were provided
-        if specs:
-            for file in specs:
-                file_path = os.path.join(UPLOAD_DIR, file.filename)
-                with open(file_path, "wb") as buffer:
-                    shutil.copyfileobj(file.file, buffer)
-                text_content = parse_document(file_path)
-                parsed_specs.append({"filename": file.filename, "content": text_content})
+    if not parsed_specs and not parsed_offers:
+        raise HTTPException(
+            status_code=400,
+            detail="No readable content found in any uploaded file.",
+        )
 
-        # Only process offers if they were provided
-        if offers:
-            for file in offers:
-                file_path = os.path.join(UPLOAD_DIR, file.filename)
-                with open(file_path, "wb") as buffer:
-                    shutil.copyfileobj(file.file, buffer)
-                text_content = parse_document(file_path)
-                parsed_offers.append({"filename": file.filename, "content": text_content})
+    result = analyze_specifications(parsed_specs, parsed_offers)
+    return {"status": "success", "data": result}
 
-        analysis_results = analyze_specifications(parsed_specs, parsed_offers)
-        
-        return {"status": "success", "data": analysis_results}
 
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+@app.get("/health")
+def health():
+    return {"status": "ok"}

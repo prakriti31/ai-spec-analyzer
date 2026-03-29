@@ -2,106 +2,186 @@ import React, { useState } from 'react';
 import Navbar from './components/Navbar';
 import FileUploader from './components/FileUploader';
 import ComparisonTable from './components/ComparisonTable';
-import Chatbox from './components/Chatbox';
+
+const MAX_FILES = 5;
 
 export default function App() {
-  const [specsFiles, setSpecsFiles] = useState([]);
-  const [offersFiles, setOffersFiles] = useState([]);
-  
-  // New state variables for backend connection
-  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [specsFiles, setSpecsFiles]     = useState([]);
+  const [offersFiles, setOffersFiles]   = useState([]);
+  const [isAnalyzing, setIsAnalyzing]   = useState(false);
   const [analysisResult, setAnalysisResult] = useState(null);
+  const [error, setError]               = useState(null);
+  const [stage, setStage]               = useState('');
 
-  // Replace your handleAnalyze function with this:
+  // ── File → Base64 ──────────────────────────────────────────────────────
+  const fileToBase64 = (file) =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.readAsDataURL(file);
+      reader.onload  = () =>
+        resolve({ name: file.name, content: reader.result.split(',')[1] });
+      reader.onerror = (err) => reject(err);
+    });
+
+  // ── Analysis Handler ───────────────────────────────────────────────────
   const handleAnalyze = async () => {
-    // NEW LOGIC: Only alert if BOTH are empty.
     if (specsFiles.length === 0 && offersFiles.length === 0) {
-      alert("Please upload at least one document (Tech Spec OR Vendor Offer) to analyze.");
+      setError('Please upload at least one file.');
       return;
     }
 
     setIsAnalyzing(true);
-    
-    const formData = new FormData();
-    // Safely append files only if they exist
-    if (specsFiles.length > 0) {
-      specsFiles.forEach(file => formData.append('specs', file));
-    }
-    if (offersFiles.length > 0) {
-      offersFiles.forEach(file => formData.append('offers', file));
-    }
+    setAnalysisResult(null);
+    setError(null);
+    setStage('Encoding files…');
 
     try {
+      const specsData  = await Promise.all(specsFiles.map(fileToBase64));
+      const offersData = await Promise.all(offersFiles.map(fileToBase64));
+
+      setStage('Sending to Llama 3 (70B) — extraction in progress…');
+
       const response = await fetch('http://localhost:8000/api/analyze', {
-        method: 'POST',
-        body: formData,
+        method:  'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body:    JSON.stringify({ specs: specsData, offers: offersData }),
       });
-      
+
+      if (!response.ok) {
+        const detail = await response.json().catch(() => ({}));
+        throw new Error(detail?.detail || `HTTP ${response.status}`);
+      }
+
+      setStage('Building comparison table…');
       const result = await response.json();
-      
+
       if (result.status === 'success') {
-        console.log("OLLAMA OUTPUT:", result.data);
         setAnalysisResult(result.data);
       } else {
-        alert("Error from backend: " + result.detail);
+        throw new Error('Backend returned an unsuccessful status.');
       }
-    } catch (error) {
-      console.error("Failed to fetch:", error);
-      alert("Could not connect to the backend. Is FastAPI running?");
+    } catch (err) {
+      console.error(err);
+      setError(
+        err.message.includes('fetch')
+          ? 'Cannot reach backend. Make sure FastAPI is running on port 8000.'
+          : err.message,
+      );
     } finally {
       setIsAnalyzing(false);
+      setStage('');
     }
   };
 
+  const canAnalyze = (specsFiles.length > 0 || offersFiles.length > 0) && !isAnalyzing;
+
+  // ── Render ─────────────────────────────────────────────────────────────
   return (
-    <div className="min-h-screen flex flex-col font-sans">
+    <div className="min-h-screen bg-gray-50 flex flex-col font-sans">
       <Navbar />
-      
+
       <main className="flex-grow p-8 max-w-7xl mx-auto w-full">
+
+        {/* Upload panels */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-8 mb-8">
-          <FileUploader title="1. Upload Technical Specs" files={specsFiles} setFiles={setSpecsFiles} />
-          <FileUploader title="2. Upload Vendor Offers" files={offersFiles} setFiles={setOffersFiles} />
+          <FileUploader
+            title="Technical Specifications"
+            accept=".csv,.pdf,.docx,.txt,.xlsx"
+            maxFiles={MAX_FILES}
+            files={specsFiles}
+            setFiles={setSpecsFiles}
+          />
+          <FileUploader
+            title="Vendor Offers"
+            accept=".csv,.pdf,.docx,.txt,.xlsx"
+            maxFiles={MAX_FILES}
+            files={offersFiles}
+            setFiles={setOffersFiles}
+          />
         </div>
 
-        <div className="flex justify-center mb-12">
-          <button 
+        {/* Analyze button */}
+        <div className="flex flex-col items-center gap-3 mb-12">
+          <button
             onClick={handleAnalyze}
-            disabled={isAnalyzing}
-            className={`px-8 py-3 rounded-md shadow-md text-white font-bold text-lg transition-all ${
-              isAnalyzing ? 'bg-gray-400 cursor-not-allowed' : 'bg-accent hover:bg-orange-600 hover:shadow-lg'
+            disabled={!canAnalyze}
+            className={`px-10 py-4 rounded-lg shadow-xl text-white font-bold text-lg transition-all ${
+              isAnalyzing
+                ? 'bg-gray-400 cursor-wait animate-pulse'
+                : canAnalyze
+                  ? 'bg-orange-500 hover:bg-orange-600 active:scale-95'
+                  : 'bg-gray-300 cursor-not-allowed'
             }`}
           >
-            {isAnalyzing ? 'Ollama is Analyzing...' : 'Run AI Analysis'}
+            {isAnalyzing ? '⚙️  Auditing…' : '📊 Generate Auditor Table'}
           </button>
+
+          {isAnalyzing && stage && (
+            <p className="text-sm text-gray-500 animate-pulse">{stage}</p>
+          )}
         </div>
 
-        {/* Only show results if analysis is complete */}
-        {/* Only show results if analysis is complete */}
+        {/* Error banner */}
+        {error && (
+          <div className="mb-8 bg-red-50 border border-red-200 text-red-700 rounded-xl px-6 py-4">
+            <strong>Error:</strong> {error}
+          </div>
+        )}
+
+        {/* Results */}
         {analysisResult && (
-          <div className="mb-12 animate-fade-in">
-            <div className="flex justify-between items-center mb-6">
-              <h2 className="text-2xl font-bold text-primary">Analysis Results</h2>
-              <button className="bg-primary hover:bg-gray-800 text-secondary px-4 py-2 rounded-md shadow-sm transition-colors font-medium">
-                Export to PDF
-              </button>
+          <div className="animate-in fade-in duration-700 space-y-8">
+
+            {/* Stats strip */}
+            <div className="flex gap-6 flex-wrap">
+              <StatBadge
+                label="Parameters"
+                value={analysisResult.rows?.length ?? 0}
+                color="orange"
+              />
+              <StatBadge
+                label="Documents"
+                value={(analysisResult.columns?.length ?? 2) - 2}
+                color="blue"
+              />
+              <StatBadge
+                label="Columns"
+                value={analysisResult.columns?.length ?? 0}
+                color="green"
+              />
             </div>
-            
-            {/* The dynamically populated Comparison Table */}
-            {/* The dynamically populated Comparison Table */}
+
+            {/* Comparison table */}
             <ComparisonTable data={analysisResult} />
 
-            {/* The Conclusion Block */}
-            <div className="bg-white p-6 rounded-lg shadow-md border border-gray-200 mt-8">
-              <h3 className="text-lg font-semibold text-primary mb-2">Conclusion</h3>
-              <p className="text-gray-700 leading-relaxed">
+            {/* Conclusion */}
+            <div className="bg-white p-8 rounded-xl shadow-lg border border-gray-100">
+              <h3 className="text-xl font-bold text-gray-800 mb-4">
+                🔍 Auditor Conclusion
+              </h3>
+              <p className="text-gray-600 leading-relaxed whitespace-pre-wrap">
                 {analysisResult.conclusion}
               </p>
             </div>
+
           </div>
         )}
       </main>
+    </div>
+  );
+}
 
-      <Chatbox />
+// ── Small helper component ─────────────────────────────────────────────
+function StatBadge({ label, value, color }) {
+  const colors = {
+    orange: 'bg-orange-50 border-orange-200 text-orange-700',
+    blue:   'bg-blue-50  border-blue-200  text-blue-700',
+    green:  'bg-green-50 border-green-200 text-green-700',
+  };
+  return (
+    <div className={`border rounded-lg px-5 py-3 ${colors[color]}`}>
+      <p className="text-2xl font-bold">{value}</p>
+      <p className="text-xs font-medium uppercase tracking-wide">{label}</p>
     </div>
   );
 }

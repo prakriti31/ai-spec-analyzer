@@ -1,84 +1,46 @@
 import React from 'react';
 
-// Dynamic colorizer: Scans the AI's text and applies colors automatically
-const getDynamicColor = (text) => {
-  if (!text) return 'bg-white text-gray-800';
-  const lowerText = String(text).toLowerCase();
-  
-  if (lowerText.includes('not specified') || lowerText.includes('not provided')) {
-    return 'bg-yellow-100 text-yellow-900 font-medium italic';
-  }
-  if (lowerText.includes('drastic') || lowerText.includes('non-compliant')) {
-    return 'bg-red-100 text-red-900 font-medium border-red-300';
-  }
-  if (lowerText.includes('superior') || lowerText.includes('exceeds')) {
-    return 'bg-green-100 text-green-900 font-medium';
-  }
-  return 'bg-white text-gray-800';
+const getAuditStyle = (text) => {
+  if (!text) return 'bg-white';
+  const val = String(text).toUpperCase();
+  if (val.includes('NOT SPECIFIED') || val.includes('MISSING')) return 'bg-orange-50 text-orange-900 border-l-2 border-orange-300';
+  if (val.includes('DRASTIC') || val.includes('CRITICAL')) return 'bg-red-50 text-red-900 border-l-4 border-red-500 font-bold';
+  if (val.includes('SUPERIOR')) return 'bg-emerald-50 text-emerald-900 border-l-4 border-emerald-500';
+  return 'bg-white text-gray-700';
 };
 
 export default function ComparisonTable({ data }) {
-  // Extract the dynamically generated columns and rows
-  const columns = Array.isArray(data?.columns) ? data.columns : [];
-  const rows = Array.isArray(data?.rows) ? data.rows : [];
+  const cols = data?.columns || [];
+  const rows = data?.rows || [];
 
-  if (columns.length === 0) {
-    return (
-      <div className="mb-8 p-6 rounded-lg bg-red-50 border border-red-200 text-red-800 shadow-sm">
-        <h3 className="font-bold text-lg mb-2">⚠️ AI Analysis Error</h3>
-        <p>The AI failed to generate the table structure. Please try running the analysis again.</p>
-      </div>
-    );
-  }
+  if (cols.length === 0) return null;
 
   return (
-    <div className="mb-8 overflow-x-auto rounded-lg shadow-md border border-gray-300">
-      <div className="bg-[#2F2F2F] px-6 py-4">
-        <h3 className="text-[#F5F5F0] font-semibold text-lg">Dynamic AI File Comparison</h3>
-      </div>
-      
-      <table className="w-full text-left border-collapse min-w-max">
-        <thead>
-          <tr className="bg-gray-100 border-b-2 border-gray-300 text-sm font-bold text-gray-700">
-            {/* Blindly render whatever columns the AI created */}
-            {columns.map((col, idx) => (
-              <th key={idx} className={`px-6 py-4 border-r border-gray-200 ${idx === 0 ? 'sticky left-0 bg-gray-100 z-10 shadow-sm' : ''}`}>
-                {col}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody className="text-sm">
-          {rows.length > 0 ? (
-            rows.map((row, rowIndex) => (
-              <tr key={rowIndex} className="border-b border-gray-200 hover:bg-gray-50 transition-colors">
-                
-                {/* Loop through the columns to pull the exact key from the AI's row dictionary */}
-                {columns.map((col, colIdx) => (
-                  <td 
-                    key={colIdx} 
-                    className={`px-6 py-4 border-r border-gray-200 ${
-                      colIdx === 0 
-                        ? 'font-bold text-gray-800 bg-white sticky left-0 z-10 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.1)]' 
-                        : getDynamicColor(row[col])
-                    }`}
-                  >
-                    {/* Render the value, or a dash if the AI skipped it */}
-                    {row[col] || '-'}
+    <div className="my-8 rounded-xl border border-gray-300 shadow-2xl overflow-hidden">
+      <div className="overflow-x-auto">
+        <table className="w-full text-left text-sm border-collapse">
+          <thead className="bg-[#2F2F2F] text-white">
+            <tr>
+              {cols.map((col, i) => (
+                <th key={i} className={`p-4 font-bold uppercase tracking-widest text-xs border-r border-gray-600 ${i === 0 ? 'sticky left-0 bg-[#2F2F2F] z-30' : ''}`}>
+                  {col}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row, i) => (
+              <tr key={i} className="border-b border-gray-200 hover:bg-gray-50 transition-all">
+                {cols.map((col, j) => (
+                  <td key={j} className={`p-4 border-r border-gray-100 ${j === 0 ? 'font-bold sticky left-0 bg-white z-20 shadow-md' : getAuditStyle(row[col])}`}>
+                    {row[col] || "—"}
                   </td>
                 ))}
-
               </tr>
-            ))
-          ) : (
-             <tr>
-               <td colSpan={columns.length} className="px-6 py-8 text-center text-gray-500 italic">
-                 No data rows extracted.
-               </td>
-             </tr>
-          )}
-        </tbody>
-      </table>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }

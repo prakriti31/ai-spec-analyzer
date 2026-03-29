@@ -1,60 +1,446 @@
-from langchain_community.llms import Ollama
+from langchain_ollama import OllamaLLM
 from langchain_core.prompts import PromptTemplate
 from langchain_core.output_parsers import JsonOutputParser
 from pydantic import BaseModel, Field
-from typing import List, Dict, Any
+from typing import List, Dict, Optional
+from difflib import SequenceMatcher
+import json
+import re
 
-# 1. Completely Dynamic, Flat Schema. No hardcoded file structures.
-class AIAnalysis(BaseModel):
-    columns: List[str] = Field(description="The headers. Start with 'Parameter', then list the filenames found, then end with 'Notes'.")
-    rows: List[Dict[str, Any]] = Field(description="The data rows. Each row is a flat dictionary where the keys are the exact column names.")
-    conclusion: str = Field(description="Final verdict.")
 
-# Keep num_ctx high so it can read all 5 files
-llm = Ollama(model="llama3", format="json", temperature=0.0, num_ctx=8192) 
-parser = JsonOutputParser(pydantic_object=AIAnalysis)
+# -----------------------------------------------------------------------
+# Pydantic Models
+# -----------------------------------------------------------------------
 
-def analyze_specifications(specs_data: list, offers_data: list) -> dict:
-    all_docs = specs_data + offers_data
-    
-    if not all_docs:
-        return {"columns": [], "rows": [], "conclusion": "No documents provided."}
-
-    combined_text = "\n\n".join([f"--- FILE: {d['filename']} ---\n{d['content']}" for d in all_docs])
-    file_names_list = [d['filename'] for d in all_docs]
-
-    prompt = PromptTemplate(
-        template="""
-        You are a lead industrial engineer. Analyze these documents and build a comparison table.
-        
-        CRITICAL RULES:
-        1. CREATE YOUR OWN COLUMNS: Your `columns` array must include 'Parameter', the filenames you see, and 'Notes'.
-        2. FLAT ROWS: Your `rows` array must contain dictionaries. The keys of these dictionaries MUST exactly match your `columns` array.
-        3. EXTRACT EVERYTHING: Create a row for every technical parameter found. If a file is missing a parameter, use the value "Not Specified".
-        4. Output strictly valid JSON.
-        
-        Files to Analyze: {file_names}
-        
-        Document Contents:
-        {documents}
-        
-        SCHEMA INSTRUCTIONS:
-        {format_instructions}
-        """,
-        input_variables=["file_names", "documents"],
-        partial_variables={"format_instructions": parser.get_format_instructions()},
+class ExtractedDoc(BaseModel):
+    parameters: List[Dict[str, str]] = Field(
+        description="List of all parameters, each with 'name' and 'value' keys"
     )
 
+
+# -----------------------------------------------------------------------
+# LLM Configuration
+# -----------------------------------------------------------------------
+
+# ── Model choice for CPU-only (64 GB RAM) ───────────────────────────────
+# llama3.1:8b  ~5 GB RAM  — fastest, great for structured CSV extraction
+# mistral:7b   ~4 GB RAM  — also excellent, slightly more instruction-following
+# llama3:70b-q4_0  ~38 GB RAM  — only if you need max accuracy and can wait
+MODEL = "llama3.1:8b"
+
+llm = OllamaLLM(
+    model=MODEL,
+    format="json",
+    temperature=0,
+    num_ctx=8192,       # CSVs rarely exceed 2-3k tokens; 8192 is plenty and 4x faster to load
+    num_predict=4096,   # extraction responses are bounded; avoids runaway generation
+    num_thread=8,       # use 8 CPU threads — tune up/down based on your core count
+)
+
+extract_parser = JsonOutputParser(pydantic_object=ExtractedDoc)
+
+
+# -----------------------------------------------------------------------
+# Text Sanitiser
+# -----------------------------------------------------------------------
+
+# Characters that confuse LLMs or break JSON serialisation
+_UNICODE_REPLACEMENTS = {
+    "\u00b0": " degrees",   # °  (the crashing byte: 0xb0 in cp1252)
+    "\u00b5": "u",          # µ  micro
+    "\u00d7": "x",          # ×  multiplication
+    "\u00f8": "0",          # ø  diameter symbol
+    "\u2013": "-",          # –  en-dash
+    "\u2014": "-",          # —  em-dash
+    "\u2019": "'",          # '  right single quote
+    "\u201c": '"',          # "  left double quote
+    "\u201d": '"',          # "  right double quote
+    "\u2212": "-",          # −  minus sign
+    "\u00b1": "+/-",        # ±
+    "\u2264": "<=",         # ≤
+    "\u2265": ">=",         # ≥
+    "\u03a9": "Ohm",        # Ω
+    "\u03bc": "u",          # μ  micro (Greek)
+    "\u00ae": "(R)",        # ®
+    "\u2122": "(TM)",       # ™
+}
+
+def sanitise_text(text: str) -> str:
+    """Replace problematic Unicode chars, strip non-printable controls."""
+    for char, replacement in _UNICODE_REPLACEMENTS.items():
+        text = text.replace(char, replacement)
+
+    # Drop remaining non-printable control chars (keep newlines/tabs)
+    text = re.sub(r"[^\x09\x0A\x0D\x20-\x7E\x80-\xFF]", " ", text)
+
+    # Collapse runs of 3+ blank lines to a single blank line
+    text = re.sub(r"\n{3,}", "\n\n", text)
+
+    return text.strip()
+
+
+# -----------------------------------------------------------------------
+# Extraction Prompt
+# -----------------------------------------------------------------------
+
+extract_prompt = PromptTemplate(
+    template="""<|begin_of_text|><|start_header_id|>system<|end_header_id|>
+You are a forensic technical auditor with one job: extract EVERY technical parameter from a document.
+
+RULES — FOLLOW EXACTLY:
+1. Extract EVERY parameter, value, measurement, rating, tolerance, certification, note, model number, date, quantity — EVERYTHING.
+2. Do NOT summarize. Do NOT skip. Do NOT group.
+3. Each parameter is a separate entry in the list.
+4. If a value is missing or unknown, write "N/A" as the value.
+5. Output ONLY valid JSON. No prose. No markdown. No extra text.
+
+REQUIRED FORMAT:
+{{
+  "parameters": [
+    {{"name": "Parameter Name", "value": "Exact Value"}},
+    {{"name": "Another Parameter", "value": "Its Value"}}
+  ]
+}}
+
+<|eot_id|><|start_header_id|>user<|end_header_id|>
+FILE: {filename}
+
+CONTENT:
+{document}
+
+<|eot_id|><|start_header_id|>assistant<|end_header_id|>""",
+    input_variables=["document", "filename"],
+)
+
+
+# -----------------------------------------------------------------------
+# Conclusion Prompt
+# -----------------------------------------------------------------------
+
+conclusion_prompt = PromptTemplate(
+    template="""You are a Senior Technical Auditor.
+
+Comparison summary:
+- Specification files: {spec_files}
+- Vendor offer files: {offer_files}
+- Total parameters compared: {total_params}
+- Parameters with at least one mismatch: {mismatch_count}
+- Top mismatches: {top_mismatches}
+
+Write a professional audit conclusion (4-6 sentences) covering:
+1. Which vendors comply with the specifications
+2. Key discrepancies or gaps
+3. Overall recommendation
+
+Return ONLY this JSON — no extra text:
+{{"conclusion": "Your conclusion text here."}}""",
+    input_variables=["spec_files", "offer_files", "total_params", "mismatch_count", "top_mismatches"],
+)
+
+
+# -----------------------------------------------------------------------
+# Robust JSON Parser
+# -----------------------------------------------------------------------
+
+def parse_json_safely(raw) -> Optional[dict]:
+    """Try multiple strategies to extract a JSON dict from LLM output."""
+    if isinstance(raw, dict):
+        return raw
+
+    text = str(raw).strip()
+
+    # Strategy 1: direct parse
     try:
-        chain = prompt | llm | parser
-        return chain.invoke({
-            "file_names": ", ".join(file_names_list), 
-            "documents": combined_text
+        return json.loads(text)
+    except Exception:
+        pass
+
+    # Strategy 2: find outermost { }
+    start = text.find("{")
+    end   = text.rfind("}") + 1
+    if start >= 0 and end > start:
+        try:
+            return json.loads(text[start:end])
+        except Exception:
+            pass
+
+    # Strategy 3: strip markdown fences
+    cleaned = re.sub(r"```(?:json)?", "", text).strip()
+    try:
+        return json.loads(cleaned)
+    except Exception:
+        pass
+
+    return None
+
+
+# -----------------------------------------------------------------------
+# Extraction with Retry
+# -----------------------------------------------------------------------
+
+def extract_parameters(doc: dict, retries: int = 3) -> List[Dict[str, str]]:
+    """
+    Run the extraction prompt on a single document.
+    Returns a list of {"name": ..., "value": ...} dicts.
+    """
+    # document_parser already handles encoding; we sanitise remaining Unicode
+    cleaned = sanitise_text(doc["content"])
+
+    print(f"\n  📝 Content preview (first 400 chars):\n  {cleaned[:400]}\n")
+
+    chain = extract_prompt | llm
+
+    for attempt in range(1, retries + 1):
+        try:
+            raw = chain.invoke({"document": cleaned, "filename": doc["filename"]})
+            print(f"  [attempt {attempt}] raw output preview: {str(raw)[:300]}")
+
+            parsed = parse_json_safely(raw)
+            if parsed is None:
+                raise ValueError("Could not parse JSON from LLM output")
+
+            params = parsed.get("parameters", [])
+
+            valid = [
+                p for p in params
+                if isinstance(p, dict)
+                and "name" in p
+                and "value" in p
+                and str(p["name"]).strip()
+            ]
+
+            if len(valid) == 0:
+                raise ValueError(
+                    f"Parsed JSON has 0 valid parameters (raw count: {len(params)})"
+                )
+
+            print(f"  ✅ Extracted {len(valid)} parameters from '{doc['filename']}'")
+            return valid
+
+        except Exception as e:
+            print(f"  ⚠️  Attempt {attempt}/{retries} failed for '{doc['filename']}': {e}")
+
+    print(f"  ❌ All {retries} attempts failed for '{doc['filename']}'. Returning empty list.")
+    return []
+
+
+# -----------------------------------------------------------------------
+# Fuzzy Parameter Normalization
+# -----------------------------------------------------------------------
+
+def string_similarity(a: str, b: str) -> float:
+    return SequenceMatcher(None, a.lower().strip(), b.lower().strip()).ratio()
+
+
+def normalize_parameter_names(
+    all_names: List[str],
+    threshold: float = 0.82,
+) -> Dict[str, str]:
+    """
+    Groups similar parameter names and returns a mapping:
+      original_name -> canonical_name  (longest in the group)
+    """
+    groups: List[List[str]] = []
+
+    for name in all_names:
+        matched_group = None
+        best_score    = 0.0
+
+        for group in groups:
+            score = max(string_similarity(name, member) for member in group)
+            if score >= threshold and score > best_score:
+                best_score    = score
+                matched_group = group
+
+        if matched_group is not None:
+            matched_group.append(name)
+        else:
+            groups.append([name])
+
+    mapping: Dict[str, str] = {}
+    for group in groups:
+        canonical = max(group, key=lambda x: len(x))
+        for name in group:
+            mapping[name] = canonical
+
+    return mapping
+
+
+# -----------------------------------------------------------------------
+# Table Builder (pure Python — guaranteed complete)
+# -----------------------------------------------------------------------
+
+def build_comparison_table(
+    extracted_data: Dict[str, List[Dict[str, str]]],
+    name_mapping: Dict[str, str],
+    all_docs: List[dict],
+) -> tuple:
+    """
+    Returns (columns, rows).
+      columns = ["Parameter", file1, file2, ..., "Notes"]
+      rows    = list of dicts keyed by column name
+    """
+    file_names = [d["filename"] for d in all_docs]
+
+    # Collect canonical params in stable insertion order
+    canonical_seen: set       = set()
+    canonical_params: List[str] = []
+
+    for doc in all_docs:
+        for p in extracted_data.get(doc["filename"], []):
+            original  = p["name"].strip()
+            canonical = name_mapping.get(original, original)
+            key       = canonical.lower()
+            if key not in canonical_seen:
+                canonical_params.append(canonical)
+                canonical_seen.add(key)
+
+    columns = ["Parameter"] + file_names + ["Notes"]
+    rows: List[Dict[str, str]] = []
+
+    for canonical in canonical_params:
+        row: Dict[str, str] = {"Parameter": canonical}
+
+        for filename in file_names:
+            params = extracted_data.get(filename, [])
+            value  = "—"
+
+            # Pass 1: exact canonical match
+            for p in params:
+                mapped = name_mapping.get(p["name"].strip(), p["name"].strip())
+                if mapped.lower() == canonical.lower():
+                    v = str(p["value"]).strip()
+                    value = v if v and v.lower() not in ("", "none", "null", "n/a") else "—"
+                    break
+
+            # Pass 2: fuzzy fallback
+            if value == "—":
+                best_score = 0.75
+                for p in params:
+                    score = string_similarity(p["name"], canonical)
+                    if score > best_score:
+                        best_score = score
+                        v = str(p["value"]).strip()
+                        value = v if v and v.lower() not in ("", "none", "null", "n/a") else "—"
+
+            row[filename] = value
+
+        row["Notes"] = ""
+        rows.append(row)
+
+    return columns, rows
+
+
+# -----------------------------------------------------------------------
+# Conclusion Generator
+# -----------------------------------------------------------------------
+
+def generate_conclusion(
+    rows: List[Dict[str, str]],
+    specs: List[dict],
+    offers: List[dict],
+) -> str:
+    spec_files  = [d["filename"] for d in specs]
+    offer_files = [d["filename"] for d in offers]
+
+    mismatches = []
+    for row in rows:
+        spec_vals = [row.get(f, "—") for f in spec_files]
+        spec_val  = next((v for v in spec_vals if v != "—"), None)
+        if not spec_val:
+            continue
+        for of in offer_files:
+            ov = row.get(of, "—")
+            if ov != "—" and ov.lower() != spec_val.lower():
+                mismatches.append(
+                    f"{row['Parameter']}: spec={spec_val}, {of}={ov}"
+                )
+
+    try:
+        chain = conclusion_prompt | llm
+        raw   = chain.invoke({
+            "spec_files":     ", ".join(spec_files)  or "none",
+            "offer_files":    ", ".join(offer_files) or "none",
+            "total_params":   len(rows),
+            "mismatch_count": len(mismatches),
+            "top_mismatches": json.dumps(mismatches[:15], ensure_ascii=False),
         })
+        parsed = parse_json_safely(raw)
+        if parsed and parsed.get("conclusion"):
+            return parsed["conclusion"]
     except Exception as e:
-        print(f"Failed to parse LLM output. Error: {str(e)}")
-        return {
-            "columns": [],
-            "rows": [],
-            "conclusion": f"Backend parsing error. Please check the FastAPI terminal."
-        }
+        print(f"⚠️  Conclusion generation failed: {e}")
+
+    return (
+        f"Analysis complete. {len(rows)} parameters were compared across "
+        f"{len(spec_files) + len(offer_files)} documents. "
+        f"{len(mismatches)} parameter mismatches were detected between "
+        f"specifications and vendor offers."
+    )
+
+
+# -----------------------------------------------------------------------
+# Main Entry Point
+# -----------------------------------------------------------------------
+
+def analyze_specifications(
+    specs: List[dict],
+    offers: List[dict],
+) -> dict:
+    all_docs = specs + offers
+    extracted_data: Dict[str, List[Dict[str, str]]] = {}
+
+    # ── Stage 1: Extraction ──────────────────────────────────────────────
+    print("\n" + "=" * 60)
+    print("STAGE 1: Extracting parameters from each document")
+    print("=" * 60)
+
+    for doc in all_docs:
+        print(f"\n📄 Processing: {doc['filename']}")
+        extracted_data[doc["filename"]] = extract_parameters(doc)
+
+    total_raw = sum(len(v) for v in extracted_data.values())
+    print(f"\n✅ Stage 1 complete. Total raw parameters extracted: {total_raw}")
+
+    # ── Stage 2: Normalization ───────────────────────────────────────────
+    print("\n" + "=" * 60)
+    print("STAGE 2: Normalizing parameter names (fuzzy merge)")
+    print("=" * 60)
+
+    all_names_ordered: List[str] = []
+    seen_lower: set = set()
+    for doc in all_docs:
+        for p in extracted_data.get(doc["filename"], []):
+            n = p["name"].strip()
+            if n.lower() not in seen_lower:
+                all_names_ordered.append(n)
+                seen_lower.add(n.lower())
+
+    name_mapping     = normalize_parameter_names(all_names_ordered, threshold=0.82)
+    unique_canonical = len({v for v in name_mapping.values()})
+    print(
+        f"✅ Stage 2 complete. "
+        f"{len(all_names_ordered)} raw names → {unique_canonical} canonical parameters"
+    )
+
+    # ── Stage 3: Build Table ─────────────────────────────────────────────
+    print("\n" + "=" * 60)
+    print("STAGE 3: Building comparison table (pure Python)")
+    print("=" * 60)
+
+    columns, rows = build_comparison_table(extracted_data, name_mapping, all_docs)
+    print(f"✅ Stage 3 complete. Table: {len(rows)} rows × {len(columns)} columns")
+
+    # ── Stage 4: Conclusion ──────────────────────────────────────────────
+    print("\n" + "=" * 60)
+    print("STAGE 4: Generating audit conclusion")
+    print("=" * 60)
+
+    conclusion = generate_conclusion(rows, specs, offers)
+    print("✅ Stage 4 complete.")
+
+    return {
+        "columns":    columns,
+        "rows":       rows,
+        "conclusion": conclusion,
+    }
