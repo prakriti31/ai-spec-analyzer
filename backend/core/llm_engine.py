@@ -20,40 +20,24 @@ class ExtractedDoc(BaseModel):
 
 
 # -----------------------------------------------------------------------
-# LLM Configuration
-# -----------------------------------------------------------------------
-
-# -----------------------------------------------------------------------
 # Central Configuration — edit here, nowhere else
 # -----------------------------------------------------------------------
 
-# Ollama model to use.
-# Options (uncomment the one you want):
-#   "llama3.1:8b"        ~5 GB RAM  — fastest, recommended for CPU
-#   "mistral:7b"         ~4 GB RAM  — also great for structured extraction
-#   "llama3:70b-instruct-q4_0"  ~38 GB RAM  — highest accuracy, slowest
-MODEL = os.environ.get("AUDITOR_MODEL", "llama3.1:8b")
+MODEL      = os.environ.get("AUDITOR_MODEL",      "llama3.1:8b")
+NUM_CTX    = int(os.environ.get("AUDITOR_NUM_CTX",    8192))
+NUM_PREDICT= int(os.environ.get("AUDITOR_NUM_PREDICT", 4096))
+NUM_THREAD = int(os.environ.get("AUDITOR_NUM_THREAD",  max(1, (os.cpu_count() or 4) - 1)))
+FUZZY_THRESHOLD      = float(os.environ.get("AUDITOR_FUZZY_THRESHOLD", 0.82))
+FUZZY_CELL_MIN       = float(os.environ.get("AUDITOR_FUZZY_CELL_MIN",  0.75))
+EXTRACT_RETRIES      = int(os.environ.get("AUDITOR_EXTRACT_RETRIES",   3))
+COMPLIANCE_BATCH_SIZE = int(os.environ.get("AUDITOR_COMPLIANCE_BATCH", 20))
 
-# Context window size. 8192 comfortably fits most CSVs.
-# Increase to 16384 if your documents are very long.
-NUM_CTX = int(os.environ.get("AUDITOR_NUM_CTX", 8192))
-
-# Max tokens the model will generate per response.
-NUM_PREDICT = int(os.environ.get("AUDITOR_NUM_PREDICT", 4096))
-
-# CPU threads. Set to your physical core count (or slightly below).
-# Detected automatically from os.cpu_count() if not overridden.
-NUM_THREAD = int(os.environ.get("AUDITOR_NUM_THREAD", max(1, (os.cpu_count() or 4) - 1)))
-
-# Fuzzy matching threshold for parameter name normalisation (0–1).
-# Lower = more aggressive merging; raise if unrelated params are being merged.
-FUZZY_THRESHOLD = float(os.environ.get("AUDITOR_FUZZY_THRESHOLD", 0.82))
-
-# Minimum similarity score for the per-cell fuzzy fallback lookup (0–1).
-FUZZY_CELL_MIN = float(os.environ.get("AUDITOR_FUZZY_CELL_MIN", 0.75))
-
-# Number of extraction retries per document before giving up.
-EXTRACT_RETRIES = int(os.environ.get("AUDITOR_EXTRACT_RETRIES", 3))
+# Compliance status constants
+SATISFIES        = "SATISFIES"
+DOES_NOT_SATISFY = "DOES NOT SATISFY"
+NOT_SPECIFIED    = "NOT SPECIFIED"
+INFORMATIONAL    = "INFORMATIONAL"
+VALID_STATUSES   = {SATISFIES, DOES_NOT_SATISFY, NOT_SPECIFIED, INFORMATIONAL}
 
 llm = OllamaLLM(
     model=MODEL,
@@ -71,39 +55,43 @@ extract_parser = JsonOutputParser(pydantic_object=ExtractedDoc)
 # Text Sanitiser
 # -----------------------------------------------------------------------
 
-# Characters that confuse LLMs or break JSON serialisation
 _UNICODE_REPLACEMENTS = {
-    "\u00b0": " degrees",   # °  (the crashing byte: 0xb0 in cp1252)
-    "\u00b5": "u",          # µ  micro
-    "\u00d7": "x",          # ×  multiplication
-    "\u00f8": "0",          # ø  diameter symbol
-    "\u2013": "-",          # –  en-dash
-    "\u2014": "-",          # —  em-dash
-    "\u2019": "'",          # '  right single quote
-    "\u201c": '"',          # "  left double quote
-    "\u201d": '"',          # "  right double quote
-    "\u2212": "-",          # −  minus sign
-    "\u00b1": "+/-",        # ±
-    "\u2264": "<=",         # ≤
-    "\u2265": ">=",         # ≥
-    "\u03a9": "Ohm",        # Ω
-    "\u03bc": "u",          # μ  micro (Greek)
-    "\u00ae": "(R)",        # ®
-    "\u2122": "(TM)",       # ™
+    "\u00b0": " degrees",
+    "\u00b5": "u",
+    "\u00d7": "x",
+    "\u00f8": "0",
+    "\u2013": "-",
+    "\u2014": "-",
+    "\u2019": "'",
+    "\u201c": '"',
+    "\u201d": '"',
+    "\u2212": "-",
+    "\u00b1": "+/-",
+    "\u2264": "<=",
+    "\u2265": ">=",
+    "\u03a9": "Ohm",
+    "\u03bc": "u",
+    "\u00ae": "(R)",
+    "\u2122": "(TM)",
 }
 
 def sanitise_text(text: str) -> str:
-    """Replace problematic Unicode chars, strip non-printable controls."""
     for char, replacement in _UNICODE_REPLACEMENTS.items():
         text = text.replace(char, replacement)
-
-    # Drop remaining non-printable control chars (keep newlines/tabs)
     text = re.sub(r"[^\x09\x0A\x0D\x20-\x7E\x80-\xFF]", " ", text)
-
-    # Collapse runs of 3+ blank lines to a single blank line
     text = re.sub(r"\n{3,}", "\n\n", text)
-
     return text.strip()
+
+
+# -----------------------------------------------------------------------
+# Missing Value Detection  (shared by all compliance functions)
+# -----------------------------------------------------------------------
+
+_MISSING_TOKENS = {"—", "-", "n/a", "na", "none", "null", "not specified", "tbd", ""}
+
+def _is_missing(val: str) -> bool:
+    """Returns True if the value is empty, N/A, or a placeholder dash."""
+    return str(val).strip().lower() in _MISSING_TOKENS
 
 
 # -----------------------------------------------------------------------
@@ -112,14 +100,31 @@ def sanitise_text(text: str) -> str:
 
 extract_prompt = PromptTemplate(
     template="""<|begin_of_text|><|start_header_id|>system<|end_header_id|>
-You are a forensic technical auditor with one job: extract EVERY technical parameter from a document.
+You are a forensic technical auditor. Your job is to extract ONLY engineering and technical parameters from a device specification or vendor offer document.
 
-RULES — FOLLOW EXACTLY:
-1. Extract EVERY parameter, value, measurement, rating, tolerance, certification, note, model number, date, quantity — EVERYTHING.
-2. Do NOT summarize. Do NOT skip. Do NOT group.
-3. Each parameter is a separate entry in the list.
-4. If a value is missing or unknown, write "N/A" as the value.
-5. Output ONLY valid JSON. No prose. No markdown. No extra text.
+EXTRACT these types of parameters:
+- Measurement ranges (temperature, pressure, flow, level, distance, speed, voltage, current, frequency, etc.)
+- Physical properties (accuracy, resolution, repeatability, response time, linearity, hysteresis)
+- Environmental ratings (ingress protection, operating temperature, humidity, hazardous area classification)
+- Electrical specs (supply voltage, power consumption, signal output type, communication protocols)
+- Mechanical specs (dimensions, weight, process connection, mounting type, material, enclosure)
+- Performance specs (measuring range, span, set point, calibration, drift)
+- Certifications and approvals (ATEX, IECEx, SIL, CE, FM, etc.)
+- Model numbers and variants (instrument model, version, configuration code)
+- Process conditions (medium, fluid type, operating pressure, operating temperature)
+
+SKIP these — they are NOT technical parameters:
+- File names, document numbers, revision letters, sheet names
+- Dates, page numbers, company names, addresses, contact info
+- Section headings, table headers, column headers
+- Administrative fields like "Prepared by", "Approved by", "Customer", "Project"
+- Error messages, diagnostic text, or anything that looks like a system error
+
+RULES:
+1. Extract EVERY genuine technical parameter you find. Do NOT skip measurements or specs.
+2. Each parameter is a separate entry. Do NOT group multiple specs into one entry.
+3. If a value is missing or unclear, write "N/A" as the value.
+4. Output ONLY valid JSON. No prose. No markdown. No extra text.
 
 REQUIRED FORMAT:
 {{
@@ -141,7 +146,7 @@ CONTENT:
 
 
 # -----------------------------------------------------------------------
-# Conclusion Prompt
+# Conclusion Prompt  (legacy single-table flow)
 # -----------------------------------------------------------------------
 
 conclusion_prompt = PromptTemplate(
@@ -166,23 +171,104 @@ Return ONLY this JSON — no extra text:
 
 
 # -----------------------------------------------------------------------
+# Per-Device Conclusion Prompt  (multi-device flow)
+# -----------------------------------------------------------------------
+
+device_conclusion_prompt = PromptTemplate(
+    template="""You are a Senior Technical Procurement Auditor evaluating vendor offers for a specific device.
+
+Device Specification: {device_name}
+Vendor Offers Evaluated: {offer_files}
+Total Parameters Compared: {total_params}
+
+Vendor Satisfaction Scores (percentage of spec parameters the vendor SATISFIES):
+{compliance_scores}
+
+Key Parameters Where Vendors DOES NOT SATISFY the Specification:
+{top_mismatches}
+
+Write a professional 3-5 sentence audit conclusion that:
+1. Identifies the best-matching vendor and the specific reasons it leads
+2. Highlights the most critical non-compliance issues for each vendor
+3. Provides a clear procurement recommendation with technical justification
+
+Return ONLY this JSON object — no extra text, no markdown:
+{{"conclusion": "Your conclusion text here.", "recommended_vendor": "exact filename of best-matching vendor"}}""",
+    input_variables=["device_name", "offer_files", "total_params", "compliance_scores", "top_mismatches"],
+)
+
+
+# -----------------------------------------------------------------------
+# Overall Conclusion Prompt  (multi-device flow)
+# -----------------------------------------------------------------------
+
+overall_conclusion_prompt = PromptTemplate(
+    template="""You are a Senior Technical Procurement Manager reviewing vendor evaluations across multiple devices.
+
+Number of devices evaluated: {num_devices}
+Number of vendors compared: {num_vendors}
+
+Per-device results:
+{device_summaries}
+
+Write a 3-5 sentence overall procurement conclusion that:
+1. Identifies which vendor performs best across all devices
+2. Notes any consistent strengths or weaknesses per vendor
+3. Gives a clear strategic procurement recommendation
+
+Return ONLY this JSON object — no extra text:
+{{"overall_conclusion": "Your conclusion text here."}}""",
+    input_variables=["num_devices", "num_vendors", "device_summaries"],
+)
+
+
+# -----------------------------------------------------------------------
+# Compliance Batch Prompt  (multi-device flow)
+# -----------------------------------------------------------------------
+
+compliance_batch_prompt = PromptTemplate(
+    template="""<|begin_of_text|><|start_header_id|>system<|end_header_id|>
+You are a technical procurement compliance auditor. For each numbered item, determine if the vendor value SATISFIES the specification requirement.
+
+VERDICT RULES:
+- "SATISFIES": Vendor meets or exceeds the specification
+  Examples:
+    spec "max 1200 degrees C", vendor "250-1600 degrees C" -> SATISFIES (range covers 1200)
+    spec "120VAC", vendor "90-260VAC 50-60Hz" -> SATISFIES (range includes 120V)
+    spec "50m", vendor "200ft/61m" -> SATISFIES (61m >= 50m)
+    spec "YES", vendor "YES" -> SATISFIES
+    spec "Multiwave", vendor "Multi-Wavelength Pyrometer" -> SATISFIES (same technology)
+    spec "1586mm", vendor "FOV1586mm/50" -> SATISFIES (value present)
+    spec "Flange mount", vendor "FM2Q: Flange Mount with 2in SS ANSI RF Flange" -> SATISFIES
+- "DOES NOT SATISFY": Vendor clearly cannot meet spec
+  Examples:
+    spec "1200 degrees C", vendor "260-925 degrees C" -> DOES NOT SATISFY (max 925 < 1200)
+    spec "YES", vendor "NO" -> DOES NOT SATISFY
+    spec "50m", vendor "30m" -> DOES NOT SATISFY
+- "NOT SPECIFIED": Spec value or vendor value is missing ("—", "N/A", blank)
+- "INFORMATIONAL": Spec has no requirement ("—") but vendor provides data for this parameter
+
+Output ONLY valid JSON — no prose, no markdown, no extra fields:
+{{"results": [{{"id": 0, "status": "SATISFIES"}}, {{"id": 1, "status": "DOES NOT SATISFY"}}, ...]}}
+<|eot_id|><|start_header_id|>user<|end_header_id|>
+{items_json}
+<|eot_id|><|start_header_id|>assistant<|end_header_id|>""",
+    input_variables=["items_json"],
+)
+
+
+# -----------------------------------------------------------------------
 # Robust JSON Parser
 # -----------------------------------------------------------------------
 
 def parse_json_safely(raw) -> Optional[dict]:
-    """Try multiple strategies to extract a JSON dict from LLM output."""
     if isinstance(raw, dict):
         return raw
-
     text = str(raw).strip()
-
-    # Strategy 1: direct parse
     try:
         return json.loads(text)
     except Exception:
         pass
-
-    # Strategy 2: find outermost { }
     start = text.find("{")
     end   = text.rfind("}") + 1
     if start >= 0 and end > start:
@@ -190,14 +276,11 @@ def parse_json_safely(raw) -> Optional[dict]:
             return json.loads(text[start:end])
         except Exception:
             pass
-
-    # Strategy 3: strip markdown fences
     cleaned = re.sub(r"```(?:json)?", "", text).strip()
     try:
         return json.loads(cleaned)
     except Exception:
         pass
-
     return None
 
 
@@ -206,44 +289,27 @@ def parse_json_safely(raw) -> Optional[dict]:
 # -----------------------------------------------------------------------
 
 def extract_parameters(doc: dict, retries: int = EXTRACT_RETRIES) -> List[Dict[str, str]]:
-    """
-    Run the extraction prompt on a single document.
-    Returns a list of {"name": ..., "value": ...} dicts.
-    """
-    # document_parser already handles encoding; we sanitise remaining Unicode
     cleaned = sanitise_text(doc["content"])
-
     print(f"\n  📝 Content preview (first 400 chars):\n  {cleaned[:400]}\n")
-
     chain = extract_prompt | llm
 
     for attempt in range(1, retries + 1):
         try:
             raw = chain.invoke({"document": cleaned, "filename": doc["filename"]})
             print(f"  [attempt {attempt}] raw output preview: {str(raw)[:300]}")
-
             parsed = parse_json_safely(raw)
             if parsed is None:
                 raise ValueError("Could not parse JSON from LLM output")
-
             params = parsed.get("parameters", [])
-
             valid = [
                 p for p in params
-                if isinstance(p, dict)
-                and "name" in p
-                and "value" in p
+                if isinstance(p, dict) and "name" in p and "value" in p
                 and str(p["name"]).strip()
             ]
-
             if len(valid) == 0:
-                raise ValueError(
-                    f"Parsed JSON has 0 valid parameters (raw count: {len(params)})"
-                )
-
+                raise ValueError(f"Parsed JSON has 0 valid parameters (raw count: {len(params)})")
             print(f"  ✅ Extracted {len(valid)} parameters from '{doc['filename']}'")
             return valid
-
         except Exception as e:
             print(f"  ⚠️  Attempt {attempt}/{retries} failed for '{doc['filename']}': {e}")
 
@@ -263,22 +329,15 @@ def normalize_parameter_names(
     all_names: List[str],
     threshold: float = FUZZY_THRESHOLD,
 ) -> Dict[str, str]:
-    """
-    Groups similar parameter names and returns a mapping:
-      original_name -> canonical_name  (longest in the group)
-    """
     groups: List[List[str]] = []
-
     for name in all_names:
         matched_group = None
         best_score    = 0.0
-
         for group in groups:
             score = max(string_similarity(name, member) for member in group)
             if score >= threshold and score > best_score:
                 best_score    = score
                 matched_group = group
-
         if matched_group is not None:
             matched_group.append(name)
         else:
@@ -289,16 +348,14 @@ def normalize_parameter_names(
         canonical = max(group, key=lambda x: len(x))
         for name in group:
             mapping[name] = canonical
-
     return mapping
 
 
 # -----------------------------------------------------------------------
-# Notes Generator (pure Python — no LLM needed)
+# Notes Generator  (legacy single-table flow — kept for /api/analyze)
 # -----------------------------------------------------------------------
 
 def _extract_number(text: str) -> Optional[float]:
-    """Pull the first numeric value out of a string, e.g. '12.5 V' → 12.5"""
     m = re.search(r"[-+]?\d+(?:[.,]\d+)?", text.replace(",", "."))
     return float(m.group().replace(",", ".")) if m else None
 
@@ -308,14 +365,6 @@ def generate_notes(
     spec_files: List[str],
     offer_files: List[str],
 ) -> str:
-    """
-    Produce a concise audit note for a single parameter row.
-
-    Handles three modes:
-      A) Spec vs Offer comparison  (both sides populated)
-      B) Spec-only or Offer-only   (only one side uploaded — compare across all files)
-      C) No files at all           (should not normally occur)
-    """
     spec_vals  = {f: row.get(f, "—") for f in spec_files}
     offer_vals = {f: row.get(f, "—") for f in offer_files}
 
@@ -324,75 +373,50 @@ def generate_notes(
     missing_offers = [f for f in offer_files if row.get(f, "—") == "—"]
     missing_specs  = [f for f in spec_files  if row.get(f, "—") == "—"]
 
-    # ── MODE B: Only one side uploaded — do a peer comparison ────────────
-    # This covers the case where all files were put in the same bucket
-    # (all specs, or all offers) so we compare them all against each other.
     if not offer_files or not spec_files:
-        all_files  = spec_files + offer_files
-        all_vals   = {f: row.get(f, "—") for f in all_files}
-        present    = {f: v for f, v in all_vals.items() if v != "—"}
-        missing    = [f for f, v in all_vals.items()    if v == "—"]
-
+        all_files = spec_files + offer_files
+        all_vals  = {f: row.get(f, "—") for f in all_files}
+        present   = {f: v for f, v in all_vals.items() if v != "—"}
+        missing   = [f for f, v in all_vals.items()    if v == "—"]
         if not present:
             return "⚠️ Not present in any file"
-
         unique_vals = list(dict.fromkeys(v.lower().strip() for v in present.values()))
-
         if missing:
             missing_str = ", ".join(missing)
             if len(unique_vals) == 1:
                 return f"⚠️ Missing in: {missing_str}"
-            else:
-                diffs = " | ".join(f"{f}: {v}" for f, v in present.items())
-                return f"❌ Values differ — {diffs} | Missing: {missing_str}"
-
+            diffs = " | ".join(f"{f}: {v}" for f, v in present.items())
+            return f"❌ Values differ — {diffs} | Missing: {missing_str}"
         if len(unique_vals) == 1:
             return "✅ Identical across all files"
-
-        # Values differ across files
         diffs = " | ".join(f"{f}: {v}" for f, v in present.items())
         return f"❌ Values differ — {diffs}"
 
-    # ── MODE A: Spec vs Offer comparison ─────────────────────────────────
-
-    # 1. Nothing anywhere
     if not present_specs and not present_offers:
         return "⚠️ Not documented in any file"
-
-    # 2. No spec value — parameter comes only from offers
     if not present_specs:
         offered_by = ", ".join(present_offers.keys())
         return f"ℹ️ Not in spec — offered by: {offered_by}"
 
-    # Reference value = first non-dash spec value
     ref_val = next(iter(present_specs.values()))
     ref_num = _extract_number(ref_val)
-
     notes: List[str] = []
 
-    # 3. All offers missing
     if not present_offers:
         all_missing = ", ".join(missing_offers)
         return f"⚠️ Spec: {ref_val} | Not provided by: {all_missing}"
-
-    # 4. Some offers missing
     if missing_offers:
         notes.append(f"⚠️ Missing in: {', '.join(missing_offers)}")
-
-    # 5. Some spec files missing their value
     if missing_specs:
         notes.append(f"ℹ️ Spec gap in: {', '.join(missing_specs)}")
 
-    # 6 & 7. Compare each offer against the spec reference
     mismatches: List[str] = []
     numeric_diffs: List[float] = []
 
     for fname, oval in present_offers.items():
         if oval.lower().strip() == ref_val.lower().strip():
-            continue  # exact match — no complaint
-
+            continue
         mismatches.append(f"{fname}: '{oval}'")
-
         if ref_num is not None:
             onum = _extract_number(oval)
             if onum is not None:
@@ -411,14 +435,13 @@ def generate_notes(
             + direction
         )
     elif not notes:
-        # All present offers matched and nothing is missing
         return "✅ All offers compliant"
 
     return " | ".join(notes)
 
 
 # -----------------------------------------------------------------------
-# Table Builder (pure Python — guaranteed complete)
+# Table Builder  (legacy single-table flow — kept for /api/analyze)
 # -----------------------------------------------------------------------
 
 def build_comparison_table(
@@ -428,15 +451,9 @@ def build_comparison_table(
     spec_files: List[str],
     offer_files: List[str],
 ) -> tuple:
-    """
-    Returns (columns, rows).
-      columns = ["Parameter", file1, file2, ..., "Notes"]
-      rows    = list of dicts keyed by column name
-    """
     file_names = [d["filename"] for d in all_docs]
 
-    # Collect canonical params in stable insertion order
-    canonical_seen: set        = set()
+    canonical_seen:   set        = set()
     canonical_params: List[str] = []
 
     for doc in all_docs:
@@ -458,7 +475,6 @@ def build_comparison_table(
             params = extracted_data.get(filename, [])
             value  = "—"
 
-            # Pass 1: exact canonical match
             for p in params:
                 mapped = name_mapping.get(p["name"].strip(), p["name"].strip())
                 if mapped.lower() == canonical.lower():
@@ -466,7 +482,6 @@ def build_comparison_table(
                     value = v if v and v.lower() not in ("", "none", "null", "n/a") else "—"
                     break
 
-            # Pass 2: fuzzy fallback
             if value == "—":
                 best_score = FUZZY_CELL_MIN
                 for p in params:
@@ -478,15 +493,547 @@ def build_comparison_table(
 
             row[filename] = value
 
-        # ── Auto-populate Notes ──────────────────────────────────────────
         row["Notes"] = generate_notes(row, spec_files, offer_files)
         rows.append(row)
 
     return columns, rows
 
 
+# =======================================================================
+# COMPLIANCE ENGINE  (multi-device flow only)
+# =======================================================================
+
+# Regex helpers
+_RANGE_RE  = re.compile(
+    r'([+-]?\d+(?:[.,]\d+)?)\s*(?:to|-|~)\s*([+-]?\d+(?:[.,]\d+)?)',
+    re.IGNORECASE,
+)
+_NUMBER_RE = re.compile(r'[+-]?\d+(?:[.,]\d+)?')
+
+
+def _parse_numbers(text: str) -> List[float]:
+    """Extract all numeric values from text."""
+    return [float(m.replace(",", ".")) for m in _NUMBER_RE.findall(text)]
+
+
+def _parse_range(text: str) -> Optional[tuple]:
+    """
+    Try to extract a (lo, hi) numeric range from text.
+    Handles: "250-1600°C", "90 to 260 VAC", "-40 to +85", "0~100"
+    """
+    m = _RANGE_RE.search(text)
+    if m:
+        lo = float(m.group(1).replace(",", "."))
+        hi = float(m.group(2).replace(",", "."))
+        return (min(lo, hi), max(lo, hi))
+    return None
+
+
+def _ft_to_m(val: float) -> float:
+    return val * 0.3048
+
+
+def _rule_check_compliance(spec_val: str, vendor_val: str) -> Optional[str]:
+    """
+    Fast rule-based compliance check.
+    Returns a status constant or None (delegate to LLM) if ambiguous.
+    """
+    s = str(spec_val).strip()
+    v = str(vendor_val).strip()
+
+    s_miss = _is_missing(s)
+    v_miss = _is_missing(v)
+
+    if s_miss and v_miss:
+        return NOT_SPECIFIED
+    if s_miss:
+        return INFORMATIONAL       # vendor offers something not required by spec
+    if v_miss:
+        return NOT_SPECIFIED       # vendor didn't provide this parameter
+
+    # Exact string match (case-insensitive, normalised whitespace)
+    s_norm = re.sub(r'\s+', ' ', s.lower())
+    v_norm = re.sub(r'\s+', ' ', v.lower())
+    if s_norm == v_norm:
+        return SATISFIES
+
+    # Spec value appears verbatim inside vendor string
+    # (e.g. "YES" in "YES, water cooled"; "1586" in "FOV1586mm/50")
+    if s_norm in v_norm:
+        return SATISFIES
+
+    # --- Numeric comparison ---
+    v_range = _parse_range(v)
+    s_nums  = _parse_numbers(s)
+
+    if v_range and s_nums:
+        sv  = s_nums[0]
+        vlo, vhi = v_range
+        if vlo <= sv <= vhi:
+            return SATISFIES
+        # Try foot→metre conversion (spec in metres, vendor range in ft-equivalent)
+        if vlo <= _ft_to_m(sv) <= vhi:
+            return SATISFIES
+        # Conclude DOES_NOT_SATISFY only when the range is clearly numeric
+        # (span >= 2 units and spec string is purely a number+unit)
+        if (vhi - vlo) >= 2:
+            return DOES_NOT_SATISFY
+
+    # Slash-notation dual value: "200ft/61m" — try each segment
+    if '/' in v:
+        for part in v.split('/'):
+            part_nums = _parse_numbers(part)
+            if part_nums and s_nums:
+                pv, sv = part_nums[0], s_nums[0]
+                if abs(pv - sv) / max(abs(sv), 1e-9) <= 0.02:
+                    return SATISFIES
+                if abs(_ft_to_m(pv) - sv) / max(abs(sv), 1e-9) <= 0.02:
+                    return SATISFIES
+
+    # Both single numeric values: within 1% tolerance
+    s_range = _parse_range(s)
+    v_nums  = _parse_numbers(v)
+    if not s_range and s_nums and v_nums and len(s_nums) == 1 and len(v_nums) == 1:
+        sv, vv = s_nums[0], v_nums[0]
+        if abs(sv) > 1e-9:
+            if abs(vv - sv) / abs(sv) <= 0.01:
+                return SATISFIES
+            if abs(_ft_to_m(vv) - sv) / abs(sv) <= 0.01:
+                return SATISFIES
+
+    return None  # LLM needed
+
+
 # -----------------------------------------------------------------------
-# Conclusion Generator
+# LLM Batch Compliance Checker  (fallback for ambiguous cases)
+# -----------------------------------------------------------------------
+
+def _batch_llm_check_compliance(items: List[Dict]) -> Dict[int, str]:
+    """
+    LLM compliance check for a list of items.
+    Each item: {"id": int, "parameter": str, "spec": str, "vendor": str}
+    Returns {item_id: status_string}.
+    """
+    try:
+        chain = compliance_batch_prompt | llm
+        raw   = chain.invoke({"items_json": json.dumps(items, ensure_ascii=False)})
+        parsed = parse_json_safely(raw)
+        if parsed and "results" in parsed:
+            result: Dict[int, str] = {}
+            for r in parsed["results"]:
+                item_id = r.get("id")
+                raw_status = str(r.get("status", "")).strip().upper()
+                # Normalise common LLM response variants
+                if "DOES NOT" in raw_status or "NOT SATISFY" in raw_status or "FAIL" in raw_status:
+                    status = DOES_NOT_SATISFY
+                elif "SATISF" in raw_status or "PASS" in raw_status or "COMPLI" in raw_status:
+                    status = SATISFIES
+                elif "INFORM" in raw_status or "ADDITIONAL" in raw_status:
+                    status = INFORMATIONAL
+                else:
+                    status = NOT_SPECIFIED
+                if isinstance(item_id, int):
+                    result[item_id] = status
+            return result
+    except Exception as e:
+        print(f"  ⚠️  Compliance batch LLM call failed: {e}")
+    return {}
+
+
+# -----------------------------------------------------------------------
+# Compliance Orchestrator
+# -----------------------------------------------------------------------
+
+def check_all_compliance(
+    rows: List[Dict[str, str]],
+    offer_files: List[str],
+) -> None:
+    """
+    Adds {vendor}_status fields to every row for every vendor.
+    Phase 1: rule-based (fast, no LLM).
+    Phase 2: LLM batch for remaining ambiguous cells.
+    Mutates rows in-place.
+    """
+    llm_queue: List[Dict]       = []
+    cell_map:  Dict[int, tuple] = {}   # item_id -> (row_idx, vendor)
+    item_id = 0
+
+    for row_idx, row in enumerate(rows):
+        spec_val = row.get("Specification", "—")
+        for vendor in offer_files:
+            vendor_val  = row.get(vendor, "—")
+            rule_result = _rule_check_compliance(spec_val, vendor_val)
+            if rule_result is not None:
+                row[f"{vendor}_status"] = rule_result
+            else:
+                llm_queue.append({
+                    "id":        item_id,
+                    "parameter": row.get("Parameter", ""),
+                    "spec":      spec_val,
+                    "vendor":    vendor_val,
+                })
+                cell_map[item_id] = (row_idx, vendor)
+                item_id += 1
+
+    total    = len(rows) * len(offer_files)
+    by_rules = total - len(llm_queue)
+    print(f"  ✅ Compliance: {by_rules}/{total} resolved by rules, {len(llm_queue)} need LLM")
+
+    if not llm_queue:
+        return
+
+    # Process in batches
+    for batch_start in range(0, len(llm_queue), COMPLIANCE_BATCH_SIZE):
+        batch = llm_queue[batch_start : batch_start + COMPLIANCE_BATCH_SIZE]
+        batch_num = batch_start // COMPLIANCE_BATCH_SIZE + 1
+        print(f"  🤖 LLM compliance batch {batch_num}: {len(batch)} items")
+        llm_results = _batch_llm_check_compliance(batch)
+
+        for item in batch:
+            iid = item["id"]
+            row_idx, vendor = cell_map[iid]
+            status = llm_results.get(iid)
+            if status is None:
+                # Conservative fallback
+                sv = rows[row_idx].get("Specification", "—")
+                vv = rows[row_idx].get(vendor, "—")
+                if _is_missing(sv):
+                    status = INFORMATIONAL if not _is_missing(vv) else NOT_SPECIFIED
+                elif _is_missing(vv):
+                    status = NOT_SPECIFIED
+                else:
+                    status = DOES_NOT_SATISFY
+            rows[row_idx][f"{vendor}_status"] = status
+
+
+# -----------------------------------------------------------------------
+# Compliance Notes Generator
+# -----------------------------------------------------------------------
+
+def generate_compliance_notes(
+    row: Dict[str, str],
+    offer_files: List[str],
+) -> str:
+    """
+    Builds a human-readable Notes string from pre-computed {vendor}_status fields.
+    No LLM call — pure string assembly.
+    """
+    spec_val = row.get("Specification", "—")
+
+    if not offer_files:
+        return ""
+
+    if _is_missing(spec_val):
+        offered = [v for v in offer_files if not _is_missing(row.get(v, "—"))]
+        if offered:
+            names = [os.path.splitext(v)[0][:20] for v in offered]
+            return f"ℹ️ No spec requirement — offered by: {', '.join(names)}"
+        return "⚠️ Not documented in spec or any vendor offer"
+
+    statuses = {v: row.get(f"{v}_status", NOT_SPECIFIED) for v in offer_files}
+
+    satisfying = [v for v, s in statuses.items() if s == SATISFIES]
+    failing    = [v for v, s in statuses.items() if s == DOES_NOT_SATISFY]
+    not_spec   = [v for v, s in statuses.items() if s == NOT_SPECIFIED]
+
+    def short(names):
+        return [os.path.splitext(n)[0][:20] for n in names]
+
+    if not satisfying and not failing:
+        return f"⚠️ Spec: {spec_val} | Not provided by any vendor"
+
+    if satisfying and not failing:
+        suffix = (f" | ⚠️ Not provided: {', '.join(short(not_spec))}" if not_spec else "")
+        return f"✅ All vendors satisfy — Spec: {spec_val}" + suffix
+
+    if not satisfying and failing:
+        suffix = (f" | ⚠️ Not provided: {', '.join(short(not_spec))}" if not_spec else "")
+        return f"❌ Does not satisfy: {', '.join(short(failing))} — Spec: {spec_val}" + suffix
+
+    # Mixed
+    parts = [f"Spec: {spec_val}"]
+    if satisfying:
+        parts.append(f"✅ {', '.join(short(satisfying))}")
+    if failing:
+        parts.append(f"❌ {', '.join(short(failing))}")
+    if not_spec:
+        parts.append(f"⚠️ Not provided: {', '.join(short(not_spec))}")
+    return " | ".join(parts)
+
+
+# -----------------------------------------------------------------------
+# Comparison Table Builder — Multi-Device Flow
+# -----------------------------------------------------------------------
+
+def build_comparison_table_multi(
+    extracted_data:      Dict[str, List[Dict[str, str]]],
+    name_mapping:        Dict[str, str],
+    spec_doc:            dict,
+    all_docs_for_device: List[dict],
+    offer_files:         List[str],
+) -> tuple:
+    """
+    Builds a comparison table for one device in the multi-device flow.
+
+    Columns: ["Parameter", "Specification"] + offer_files + ["Notes"]
+
+    The spec filename is NOT in the columns — its values appear in the
+    "Specification" column. {vendor}_status fields are added by
+    check_all_compliance() after this function returns.
+    """
+    spec_filename = spec_doc["filename"]
+
+    # Collect canonical parameter list
+    canonical_seen:   set        = set()
+    canonical_params: List[str] = []
+
+    for doc in all_docs_for_device:
+        for p in extracted_data.get(doc["filename"], []):
+            original  = p["name"].strip()
+            canonical = name_mapping.get(original, original)
+            key       = canonical.lower()
+            if key not in canonical_seen:
+                canonical_params.append(canonical)
+                canonical_seen.add(key)
+
+    columns = ["Parameter", "Specification"] + offer_files + ["Notes"]
+    rows: List[Dict[str, str]] = []
+
+    for canonical in canonical_params:
+        row: Dict[str, str] = {"Parameter": canonical}
+
+        # ── Spec value → "Specification" column ─────────────────────────
+        spec_params = extracted_data.get(spec_filename, [])
+        spec_value  = "—"
+        for p in spec_params:
+            mapped = name_mapping.get(p["name"].strip(), p["name"].strip())
+            if mapped.lower() == canonical.lower():
+                v = str(p["value"]).strip()
+                spec_value = v if v and v.lower() not in ("", "none", "null", "n/a") else "—"
+                break
+        if spec_value == "—":
+            best_score = FUZZY_CELL_MIN
+            for p in spec_params:
+                score = string_similarity(p["name"], canonical)
+                if score > best_score:
+                    best_score = score
+                    v = str(p["value"]).strip()
+                    spec_value = v if v and v.lower() not in ("", "none", "null", "n/a") else "—"
+
+        row["Specification"] = spec_value
+
+        # ── Vendor values ─────────────────────────────────────────────────
+        for filename in offer_files:
+            params = extracted_data.get(filename, [])
+            value  = "—"
+            for p in params:
+                mapped = name_mapping.get(p["name"].strip(), p["name"].strip())
+                if mapped.lower() == canonical.lower():
+                    v = str(p["value"]).strip()
+                    value = v if v and v.lower() not in ("", "none", "null", "n/a") else "—"
+                    break
+            if value == "—":
+                best_score = FUZZY_CELL_MIN
+                for p in params:
+                    score = string_similarity(p["name"], canonical)
+                    if score > best_score:
+                        best_score = score
+                        v = str(p["value"]).strip()
+                        value = v if v and v.lower() not in ("", "none", "null", "n/a") else "—"
+            row[filename] = value
+
+        row["Notes"] = ""   # filled after check_all_compliance()
+        rows.append(row)
+
+    return columns, rows
+
+
+# =======================================================================
+# MULTI-DEVICE FLOW  (used by /api/analyze-multi)
+# =======================================================================
+
+def _compute_vendor_pros_cons(
+    rows: List[Dict[str, str]],
+    spec_file: str,
+    offer_files: List[str],
+) -> tuple:
+    """
+    Compute per-vendor pros (SATISFIES) and cons (DOES_NOT_SATISFY / NOT_SPECIFIED)
+    using the {vendor}_status fields written by check_all_compliance().
+    """
+    pros: Dict[str, List[str]] = {v: [] for v in offer_files}
+    cons: Dict[str, List[str]] = {v: [] for v in offer_files}
+
+    for row in rows:
+        # Support both the new "Specification" column and old spec-filename column
+        spec_val = row.get("Specification") or row.get(spec_file, "—")
+        if _is_missing(spec_val):
+            continue
+        param = row.get("Parameter", "")
+
+        for vendor in offer_files:
+            vendor_val = row.get(vendor, "—")
+            status     = row.get(f"{vendor}_status", NOT_SPECIFIED)
+
+            if status == SATISFIES:
+                pros[vendor].append(f"{param}: {vendor_val}")
+            elif status == DOES_NOT_SATISFY:
+                cons[vendor].append(
+                    f"{param}: spec='{spec_val}', offered='{vendor_val}'"
+                )
+            elif status == NOT_SPECIFIED:
+                cons[vendor].append(f"{param}: not provided by vendor")
+
+    return (
+        {v: items[:6] for v, items in pros.items()},
+        {v: items[:6] for v, items in cons.items()},
+    )
+
+
+def generate_device_conclusion(
+    device_name: str,
+    rows: List[Dict[str, str]],
+    spec_file: str,
+    offer_files: List[str],
+) -> dict:
+    """
+    Compute satisfaction scores and generate a per-device conclusion.
+    Scores are based on SATISFIES status; narrative is written by the LLM.
+    """
+    # ── Satisfaction scores (SATISFIES / total with a spec requirement) ──
+    compliance_scores: Dict[str, float] = {}
+    for vendor in offer_files:
+        satisfied = 0
+        total     = 0
+        for row in rows:
+            spec_val = row.get("Specification") or row.get(spec_file, "—")
+            if _is_missing(spec_val):
+                continue
+            total += 1
+            if row.get(f"{vendor}_status") == SATISFIES:
+                satisfied += 1
+        compliance_scores[vendor] = round(
+            (satisfied / total * 100) if total > 0 else 0, 1
+        )
+
+    # ── Pros / Cons ───────────────────────────────────────────────────────
+    pros, cons = _compute_vendor_pros_cons(rows, spec_file, offer_files)
+
+    # ── Non-compliant parameter list for LLM context ─────────────────────
+    mismatches: List[str] = []
+    for row in rows:
+        spec_val = row.get("Specification") or row.get(spec_file, "—")
+        if _is_missing(spec_val):
+            continue
+        for vendor in offer_files:
+            if row.get(f"{vendor}_status") == DOES_NOT_SATISFY:
+                ov = row.get(vendor, "—")
+                mismatches.append(
+                    f"{row.get('Parameter', '')}: spec='{spec_val}', "
+                    f"{vendor}='{ov}'"
+                )
+
+    best_vendor = (
+        max(compliance_scores, key=compliance_scores.get)
+        if compliance_scores else ""
+    )
+
+    # ── LLM narrative ─────────────────────────────────────────────────────
+    try:
+        chain      = device_conclusion_prompt | llm
+        scores_str = "\n".join(
+            f"  {v}: {s}% of parameters satisfy"
+            for v, s in compliance_scores.items()
+        )
+        raw = chain.invoke({
+            "device_name":       device_name,
+            "offer_files":       ", ".join(offer_files),
+            "total_params":      len(rows),
+            "compliance_scores": scores_str,
+            "top_mismatches":    json.dumps(mismatches[:20], ensure_ascii=False),
+        })
+        parsed = parse_json_safely(raw)
+        if parsed and parsed.get("conclusion"):
+            return {
+                "conclusion":         parsed["conclusion"],
+                "recommended_vendor": parsed.get("recommended_vendor", best_vendor),
+                "compliance_scores":  compliance_scores,
+                "pros":               pros,
+                "cons":               cons,
+            }
+    except Exception as e:
+        print(f"⚠️  Device conclusion LLM failed for '{device_name}': {e}")
+
+    # ── Python fallback ───────────────────────────────────────────────────
+    sorted_vendors = sorted(compliance_scores.items(), key=lambda x: x[1], reverse=True)
+    conclusion = (
+        f"Analysis of {device_name} complete. "
+        f"{len(rows)} parameters evaluated across {len(offer_files)} vendor(s). "
+    )
+    if sorted_vendors:
+        best_name, best_score = sorted_vendors[0]
+        conclusion += (
+            f"{best_name} satisfies {best_score}% of the specified parameters "
+            f"and is recommended. "
+        )
+        if len(sorted_vendors) > 1:
+            others = ", ".join(f"{n} ({s}%)" for n, s in sorted_vendors[1:])
+            conclusion += f"Other vendors scored: {others}."
+
+    return {
+        "conclusion":         conclusion,
+        "recommended_vendor": best_vendor,
+        "compliance_scores":  compliance_scores,
+        "pros":               pros,
+        "cons":               cons,
+    }
+
+
+def generate_overall_conclusion(devices: List[dict], offer_files: List[str]) -> str:
+    """Generate a single overall conclusion across all devices."""
+    if not devices:
+        return "No devices were analyzed."
+
+    device_summaries: List[str] = []
+    vendor_win_count: Dict[str, int] = {}
+
+    for d in devices:
+        scores = d.get("compliance_scores", {})
+        best   = max(scores, key=scores.get) if scores else "N/A"
+        best_s = scores.get(best, 0)
+        vendor_win_count[best] = vendor_win_count.get(best, 0) + 1
+        snippet = d["conclusion"][:120].rstrip() + "…"
+        device_summaries.append(
+            f"- {d['device_name']}: best vendor = {best} ({best_s}% satisfaction). {snippet}"
+        )
+
+    try:
+        chain = overall_conclusion_prompt | llm
+        raw   = chain.invoke({
+            "num_devices":      len(devices),
+            "num_vendors":      len(offer_files),
+            "device_summaries": "\n".join(device_summaries),
+        })
+        parsed = parse_json_safely(raw)
+        if parsed and parsed.get("overall_conclusion"):
+            return parsed["overall_conclusion"]
+    except Exception as e:
+        print(f"⚠️  Overall conclusion LLM failed: {e}")
+
+    top_vendor = (
+        max(vendor_win_count, key=vendor_win_count.get)
+        if vendor_win_count else "N/A"
+    )
+    wins = vendor_win_count.get(top_vendor, 0)
+    return (
+        f"Analysis complete across {len(devices)} device(s) and {len(offer_files)} vendor(s). "
+        f"{top_vendor} performed best in {wins} out of {len(devices)} device evaluation(s). "
+        f"Review per-device conclusions above for detailed breakdowns and procurement guidance."
+    )
+
+
+# -----------------------------------------------------------------------
+# Legacy Conclusion Generator  (used by the single-table /api/analyze)
 # -----------------------------------------------------------------------
 
 def generate_conclusion(
@@ -506,9 +1053,7 @@ def generate_conclusion(
         for of in offer_files:
             ov = row.get(of, "—")
             if ov != "—" and ov.lower() != spec_val.lower():
-                mismatches.append(
-                    f"{row['Parameter']}: spec={spec_val}, {of}={ov}"
-                )
+                mismatches.append(f"{row['Parameter']}: spec={spec_val}, {of}={ov}")
 
     try:
         chain = conclusion_prompt | llm
@@ -528,23 +1073,18 @@ def generate_conclusion(
     return (
         f"Analysis complete. {len(rows)} parameters were compared across "
         f"{len(spec_files) + len(offer_files)} documents. "
-        f"{len(mismatches)} parameter mismatches were detected between "
-        f"specifications and vendor offers."
+        f"{len(mismatches)} parameter mismatches were detected."
     )
 
 
 # -----------------------------------------------------------------------
-# Main Entry Point
+# Legacy Entry Point  (single-table flow — kept for /api/analyze)
 # -----------------------------------------------------------------------
 
-def analyze_specifications(
-    specs: List[dict],
-    offers: List[dict],
-) -> dict:
+def analyze_specifications(specs: List[dict], offers: List[dict]) -> dict:
     all_docs = specs + offers
     extracted_data: Dict[str, List[Dict[str, str]]] = {}
 
-    # ── Stage 1: Extraction ──────────────────────────────────────────────
     print("\n" + "=" * 60)
     print("STAGE 1: Extracting parameters from each document")
     print("=" * 60)
@@ -554,11 +1094,10 @@ def analyze_specifications(
         extracted_data[doc["filename"]] = extract_parameters(doc)
 
     total_raw = sum(len(v) for v in extracted_data.values())
-    print(f"\n✅ Stage 1 complete. Total raw parameters extracted: {total_raw}")
+    print(f"\n✅ Stage 1 complete. Total raw parameters: {total_raw}")
 
-    # ── Stage 2: Normalization ───────────────────────────────────────────
     print("\n" + "=" * 60)
-    print("STAGE 2: Normalizing parameter names (fuzzy merge)")
+    print("STAGE 2: Normalizing parameter names")
     print("=" * 60)
 
     all_names_ordered: List[str] = []
@@ -572,14 +1111,10 @@ def analyze_specifications(
 
     name_mapping     = normalize_parameter_names(all_names_ordered)
     unique_canonical = len({v for v in name_mapping.values()})
-    print(
-        f"✅ Stage 2 complete. "
-        f"{len(all_names_ordered)} raw names → {unique_canonical} canonical parameters"
-    )
+    print(f"✅ {len(all_names_ordered)} raw names → {unique_canonical} canonical parameters")
 
-    # ── Stage 3: Build Table ─────────────────────────────────────────────
     print("\n" + "=" * 60)
-    print("STAGE 3: Building comparison table (pure Python)")
+    print("STAGE 3: Building comparison table")
     print("=" * 60)
 
     spec_files  = [d["filename"] for d in specs]
@@ -587,18 +1122,130 @@ def analyze_specifications(
     columns, rows = build_comparison_table(
         extracted_data, name_mapping, all_docs, spec_files, offer_files
     )
-    print(f"✅ Stage 3 complete. Table: {len(rows)} rows × {len(columns)} columns")
+    print(f"✅ Table: {len(rows)} rows × {len(columns)} columns")
 
-    # ── Stage 4: Conclusion ──────────────────────────────────────────────
     print("\n" + "=" * 60)
-    print("STAGE 4: Generating audit conclusion")
+    print("STAGE 4: Generating conclusion")
     print("=" * 60)
 
     conclusion = generate_conclusion(rows, specs, offers)
     print("✅ Stage 4 complete.")
 
+    return {"columns": columns, "rows": rows, "conclusion": conclusion}
+
+
+# -----------------------------------------------------------------------
+# Multi-Device Entry Point  (used by /api/analyze-multi)
+# -----------------------------------------------------------------------
+
+def analyze_multi_device(specs: List[dict], offers: List[dict]) -> dict:
+    """
+    Main entry point for the multi-device flow.
+
+    Each spec document = one device.
+    All offer documents = vendors compared against every device.
+
+    New in this version:
+    - Table columns: [Parameter, Specification, vendor1..N, Notes]
+    - Each row has {vendor}_status fields: SATISFIES / DOES NOT SATISFY /
+      NOT SPECIFIED / INFORMATIONAL
+    - Compliance scores are based on SATISFIES count, not string equality
+    """
+    offer_files = [d["filename"] for d in offers]
+
+    # ── Stage 1: Extract from all vendor offers (done once) ───────────────
+    print("\n" + "=" * 60)
+    print("STAGE 1: Extracting parameters from vendor offers")
+    print("=" * 60)
+
+    offer_extracted: Dict[str, List[Dict[str, str]]] = {}
+    for doc in offers:
+        print(f"\n📄 Processing offer: {doc['filename']}")
+        offer_extracted[doc["filename"]] = extract_parameters(doc)
+
+    # ── Stage 2: Process each device spec ────────────────────────────────
+    devices: List[dict] = []
+
+    for spec_idx, spec_doc in enumerate(specs):
+        print(f"\n{'=' * 60}")
+        print(f"DEVICE {spec_idx + 1}/{len(specs)}: {spec_doc['filename']}")
+        print("=" * 60)
+
+        # Extract spec parameters
+        print(f"\n📄 Extracting spec: {spec_doc['filename']}")
+        spec_extracted = extract_parameters(spec_doc)
+
+        # Merge into one lookup
+        extracted_data: Dict[str, List[Dict[str, str]]] = {
+            spec_doc["filename"]: spec_extracted
+        }
+        for doc in offers:
+            extracted_data[doc["filename"]] = offer_extracted[doc["filename"]]
+
+        # Normalize names (per-device scope keeps mappings clean)
+        all_docs_for_device = [spec_doc] + offers
+        all_names_ordered: List[str] = []
+        seen_lower: set = set()
+        for doc in all_docs_for_device:
+            for p in extracted_data.get(doc["filename"], []):
+                n = p["name"].strip()
+                if n.lower() not in seen_lower:
+                    all_names_ordered.append(n)
+                    seen_lower.add(n.lower())
+
+        name_mapping = normalize_parameter_names(all_names_ordered)
+        print(
+            f"✅ Normalized to "
+            f"{len({v for v in name_mapping.values()})} canonical parameters"
+        )
+
+        # Build comparison table (new multi-device version)
+        print(f"\n📊 Building comparison table...")
+        columns, rows = build_comparison_table_multi(
+            extracted_data,
+            name_mapping,
+            spec_doc,
+            all_docs_for_device,
+            offer_files,
+        )
+        print(f"✅ Table: {len(rows)} rows × {len(columns)} columns")
+
+        # Run compliance checks (rule-based + LLM fallback)
+        print(f"\n🔍 Running compliance checks for '{spec_doc['filename']}'...")
+        check_all_compliance(rows, offer_files)
+
+        # Generate Notes from compliance statuses
+        for row in rows:
+            row["Notes"] = generate_compliance_notes(row, offer_files)
+        print("✅ Compliance checks and notes complete.")
+
+        # Generate per-device conclusion + scores + pros/cons
+        print(f"\n📝 Generating conclusion for '{spec_doc['filename']}'...")
+        conclusion_data = generate_device_conclusion(
+            spec_doc["filename"], rows, spec_doc["filename"], offer_files
+        )
+
+        devices.append({
+            "device_name":        spec_doc["filename"],
+            "columns":            columns,
+            "rows":               rows,
+            "conclusion":         conclusion_data["conclusion"],
+            "recommended_vendor": conclusion_data.get("recommended_vendor", ""),
+            "compliance_scores":  conclusion_data.get("compliance_scores", {}),
+            "pros":               conclusion_data.get("pros", {}),
+            "cons":               conclusion_data.get("cons", {}),
+        })
+
+    # ── Stage 3: Overall conclusion ───────────────────────────────────────
+    print("\n" + "=" * 60)
+    print("STAGE FINAL: Generating overall procurement conclusion")
+    print("=" * 60)
+
+    overall = generate_overall_conclusion(devices, offer_files)
+    print("✅ Done.")
+
     return {
-        "columns":    columns,
-        "rows":       rows,
-        "conclusion": conclusion,
+        "devices":            devices,
+        "overall_conclusion": overall,
+        "offer_files":        offer_files,
     }

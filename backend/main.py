@@ -6,9 +6,8 @@ import base64
 import os
 
 from core.document_parser import parse_document
-from core.llm_engine import analyze_specifications
+from core.llm_engine import analyze_specifications, analyze_multi_device
 
-# Ensure uploads directory exists on startup
 os.makedirs("uploads", exist_ok=True)
 
 app = FastAPI(title="Technical Auditor API")
@@ -34,14 +33,14 @@ class AnalyzeRequest(BaseModel):
 
 def decode_and_parse(file_list: List[FileData]) -> List[dict]:
     """
-    Decode base64 files, write them to disk, parse to plaintext.
+    Decode base64 files, write to disk, parse to plaintext.
     Returns list of {"filename": str, "content": str}.
     """
     results = []
     for item in file_list:
         try:
             file_bytes = base64.b64decode(item.content)
-            file_path = os.path.join("uploads", item.name)
+            file_path  = os.path.join("uploads", item.name)
 
             with open(file_path, "wb") as f:
                 f.write(file_bytes)
@@ -61,12 +60,14 @@ def decode_and_parse(file_list: List[FileData]) -> List[dict]:
     return results
 
 
+# ── Legacy single-table endpoint (kept for backwards compatibility) ──────
+
 @app.post("/api/analyze")
 async def analyze_documents(request: AnalyzeRequest):
     if not request.specs and not request.offers:
         raise HTTPException(status_code=400, detail="No files provided.")
 
-    parsed_specs = decode_and_parse(request.specs)
+    parsed_specs  = decode_and_parse(request.specs)
     parsed_offers = decode_and_parse(request.offers)
 
     if not parsed_specs and not parsed_offers:
@@ -76,6 +77,64 @@ async def analyze_documents(request: AnalyzeRequest):
         )
 
     result = analyze_specifications(parsed_specs, parsed_offers)
+    return {"status": "success", "data": result}
+
+
+# ── Multi-device endpoint (one table per spec file, vs all offer files) ──
+
+@app.post("/api/analyze-multi")
+async def analyze_multi_documents(request: AnalyzeRequest):
+    """
+    Each spec file is treated as a separate device.
+    All offer files are compared against every device.
+
+    Response shape:
+    {
+        "status": "success",
+        "data": {
+            "devices": [
+                {
+                    "device_name": str,
+                    "columns": [...],
+                    "rows": [...],
+                    "conclusion": str,
+                    "recommended_vendor": str,
+                    "compliance_scores": { vendor_filename: float },
+                    "pros": { vendor_filename: [str] },
+                    "cons": { vendor_filename: [str] }
+                }
+            ],
+            "overall_conclusion": str,
+            "offer_files": [str]
+        }
+    }
+    """
+    if not request.specs:
+        raise HTTPException(
+            status_code=400,
+            detail="At least one device specification file is required.",
+        )
+    if not request.offers:
+        raise HTTPException(
+            status_code=400,
+            detail="At least one vendor offer file is required.",
+        )
+
+    parsed_specs  = decode_and_parse(request.specs)
+    parsed_offers = decode_and_parse(request.offers)
+
+    if not parsed_specs:
+        raise HTTPException(
+            status_code=400,
+            detail="No readable content found in specification files.",
+        )
+    if not parsed_offers:
+        raise HTTPException(
+            status_code=400,
+            detail="No readable content found in vendor offer files.",
+        )
+
+    result = analyze_multi_device(parsed_specs, parsed_offers)
     return {"status": "success", "data": result}
 
 

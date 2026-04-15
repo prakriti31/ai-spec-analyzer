@@ -3,37 +3,41 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import Navbar from './components/Navbar';
 import FileUploader from './components/FileUploader';
-import ComparisonTable from './components/ComparisonTable';
+import DeviceSection from './components/DeviceSection';
 
-const MAX_FILES = 5;
+const MAX_FILES = 10;
+
+// ── File → Base64 helper ───────────────────────────────────────────────
+const fileToBase64 = (file) =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.readAsDataURL(file);
+    reader.onload  = () =>
+      resolve({ name: file.name, content: reader.result.split(',')[1] });
+    reader.onerror = (err) => reject(err);
+  });
 
 export default function App() {
-  const [specsFiles, setSpecsFiles]         = useState([]);
-  const [offersFiles, setOffersFiles]       = useState([]);
-  const [isAnalyzing, setIsAnalyzing]       = useState(false);
-  const [analysisResult, setAnalysisResult] = useState(null);
-  const [error, setError]                   = useState(null);
-  const [stage, setStage]                   = useState('');
+  const [specsFiles,  setSpecsFiles]  = useState([]);
+  const [offersFiles, setOffersFiles] = useState([]);
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [result,      setResult]      = useState(null);   // analysisResult.data
+  const [error,       setError]       = useState(null);
+  const [stage,       setStage]       = useState('');
 
-  // ── File → Base64 ──────────────────────────────────────────────────────
-  const fileToBase64 = (file) =>
-    new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.readAsDataURL(file);
-      reader.onload  = () =>
-        resolve({ name: file.name, content: reader.result.split(',')[1] });
-      reader.onerror = (err) => reject(err);
-    });
-
-  // ── Analysis Handler ───────────────────────────────────────────────────
+  // ── Analyze handler ──────────────────────────────────────────────────
   const handleAnalyze = async () => {
-    if (specsFiles.length === 0 && offersFiles.length === 0) {
-      setError('Please upload at least one file.');
+    if (specsFiles.length === 0) {
+      setError('Please upload at least one device specification file.');
+      return;
+    }
+    if (offersFiles.length === 0) {
+      setError('Please upload at least one vendor offer file.');
       return;
     }
 
     setIsAnalyzing(true);
-    setAnalysisResult(null);
+    setResult(null);
     setError(null);
     setStage('Encoding files…');
 
@@ -41,9 +45,12 @@ export default function App() {
       const specsData  = await Promise.all(specsFiles.map(fileToBase64));
       const offersData = await Promise.all(offersFiles.map(fileToBase64));
 
-      setStage('Sending to LLM — extraction in progress…');
+      setStage(
+        `Analyzing ${specsFiles.length} device(s) against ` +
+        `${offersFiles.length} vendor offer(s)…`
+      );
 
-      const response = await fetch('http://localhost:8000/api/analyze', {
+      const response = await fetch('http://localhost:8000/api/analyze-multi', {
         method:  'POST',
         headers: { 'Content-Type': 'application/json' },
         body:    JSON.stringify({ specs: specsData, offers: offersData }),
@@ -54,11 +61,11 @@ export default function App() {
         throw new Error(detail?.detail || `HTTP ${response.status}`);
       }
 
-      setStage('Building comparison table…');
-      const result = await response.json();
+      setStage('Building comparison tables…');
+      const json = await response.json();
 
-      if (result.status === 'success') {
-        setAnalysisResult(result.data);
+      if (json.status === 'success') {
+        setResult(json.data);
       } else {
         throw new Error('Backend returned an unsuccessful status.');
       }
@@ -75,175 +82,207 @@ export default function App() {
     }
   };
 
-  // ── PDF Download ───────────────────────────────────────────────────────
+  // ── PDF export ───────────────────────────────────────────────────────
   const handleDownloadPDF = () => {
-    if (!analysisResult) return;
+    if (!result) return;
 
-    const { columns, rows, conclusion } = analysisResult;
-    const allFiles = [...specsFiles, ...offersFiles].map(f => f.name);
-    const now      = new Date().toLocaleString();
+    const { devices = [], overall_conclusion = '', offer_files = [] } = result;
+    const now = new Date().toLocaleString();
 
-    const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a3' });
+    const doc  = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a3' });
+    const pageW = doc.internal.pageSize.getWidth();
+    const pageH = doc.internal.pageSize.getHeight();
 
-    // ── Page header ──────────────────────────────────────────────────────
-    doc.setFillColor(30, 30, 30);
-    doc.rect(0, 0, doc.internal.pageSize.getWidth(), 22, 'F');
-    doc.setTextColor(255, 255, 255);
-    doc.setFontSize(14);
-    doc.setFont('helvetica', 'bold');
-    doc.text('AI Spec Analyzer — Audit Report', 14, 14);
-
-    doc.setFontSize(8);
-    doc.setFont('helvetica', 'normal');
-    doc.text(`Generated: ${now}`, doc.internal.pageSize.getWidth() - 14, 14, { align: 'right' });
-
-    // ── File list ────────────────────────────────────────────────────────
-    let cursorY = 30;
-    doc.setTextColor(40, 40, 40);
-    doc.setFontSize(9);
-    doc.setFont('helvetica', 'bold');
-
-    const specNames  = specsFiles.map(f => f.name);
-    const offerNames = offersFiles.map(f => f.name);
-
-    if (specNames.length > 0) {
-      doc.text('Specification files:', 14, cursorY);
-      doc.setFont('helvetica', 'normal');
-      doc.text(specNames.join('   |   '), 50, cursorY);
-      cursorY += 7;
-      doc.setFont('helvetica', 'bold');
-    }
-
-    if (offerNames.length > 0) {
-      doc.text('Vendor offer files:', 14, cursorY);
-      doc.setFont('helvetica', 'normal');
-      doc.text(offerNames.join('   |   '), 50, cursorY);
-      cursorY += 7;
-      doc.setFont('helvetica', 'bold');
-    }
-
-    // When all files were uploaded to one side, list them generically
-    if (specNames.length === 0 && offerNames.length === 0 && allFiles.length > 0) {
-      doc.text('Analysed files:', 14, cursorY);
-      doc.setFont('helvetica', 'normal');
-      doc.text(allFiles.join('   |   '), 50, cursorY);
-      cursorY += 7;
-    }
-
-    cursorY += 3; // small gap before table
-
-    // ── Comparison table ─────────────────────────────────────────────────
-    const tableHead = [columns];
-    const tableBody = rows.map(row => columns.map(col => row[col] ?? '—'));
-
-    // Color-code Notes column cells
-    autoTable(doc, {
-      head:      tableHead,
-      body:      tableBody,
-      startY:    cursorY,
-      margin:    { left: 14, right: 14 },
-      tableWidth: 'auto',
-      styles: {
-        fontSize:  7,
-        cellPadding: 2.5,
-        overflow:  'linebreak',
-        valign:    'middle',
-        textColor: [40, 40, 40],
-      },
-      headStyles: {
-        fillColor:  [30, 30, 30],
-        textColor:  [255, 255, 255],
-        fontStyle:  'bold',
-        fontSize:   7.5,
-      },
-      columnStyles: {
-        // Parameter column — slightly wider & bold
-        0: { fontStyle: 'bold', cellWidth: 45 },
-        // Notes column — last column
-        [columns.length - 1]: { cellWidth: 55 },
-      },
-      alternateRowStyles: {
-        fillColor: [248, 248, 248],
-      },
-      // Color-code Notes cells based on content
-      didParseCell(data) {
-        if (data.column.index === columns.length - 1 && data.section === 'body') {
-          const text = String(data.cell.raw || '');
-          if (text.startsWith('❌') || text.includes('Mismatch')) {
-            data.cell.styles.textColor = [180, 30, 30];
-            data.cell.styles.fontStyle = 'bold';
-          } else if (text.startsWith('⚠️') || text.includes('Missing')) {
-            data.cell.styles.textColor = [180, 100, 0];
-            data.cell.styles.fontStyle = 'bold';
-          } else if (text.startsWith('✅') || text.startsWith('✓') || text.includes('Match') || text.includes('compliant') || text.includes('Identical')) {
-            data.cell.styles.textColor = [30, 130, 60];
-          } else if (text.startsWith('ℹ️') || text.includes('Offer-only') || text.includes('Not in spec')) {
-            data.cell.styles.textColor = [60, 90, 180];
-          }
-        }
-      },
-      // Repeat header on every page
-      showHead: 'everyPage',
-    });
-
-    // ── Conclusion section ───────────────────────────────────────────────
-    const finalY = doc.lastAutoTable.finalY + 10;
-    const pageW  = doc.internal.pageSize.getWidth();
-    const pageH  = doc.internal.pageSize.getHeight();
-
-    // If conclusion won't fit on current page, add a new one
-    if (finalY > pageH - 40) {
-      doc.addPage();
+    const addBanner = (title) => {
       doc.setFillColor(30, 30, 30);
       doc.rect(0, 0, pageW, 22, 'F');
       doc.setTextColor(255, 255, 255);
-      doc.setFontSize(14);
+      doc.setFontSize(13);
       doc.setFont('helvetica', 'bold');
-      doc.text('AI Spec Analyzer — Audit Report (continued)', 14, 14);
-    }
+      doc.text(title, 14, 14);
+      doc.setFontSize(8);
+      doc.setFont('helvetica', 'normal');
+      doc.text(`Generated: ${now}`, pageW - 14, 14, { align: 'right' });
+    };
 
-    const conclusionY = finalY > pageH - 40 ? 30 : finalY;
+    let firstPage = true;
 
-    doc.setDrawColor(220, 220, 220);
-    doc.setFillColor(250, 250, 250);
-    doc.roundedRect(14, conclusionY, pageW - 28, 8, 2, 2, 'FD');
+    devices.forEach((device) => {
+      if (!firstPage) doc.addPage();
+      addBanner(`AI Spec Analyzer — ${device.device_name}`);
+      firstPage = false;
 
-    doc.setTextColor(40, 40, 40);
-    doc.setFontSize(10);
+      let y = 30;
+
+      // Compliance scores line
+      const scores = device.compliance_scores || {};
+      const scoresStr = Object.entries(scores)
+        .map(([v, s]) => `${v}: ${s}%`)
+        .join('   |   ');
+
+      doc.setFontSize(8.5);
+      doc.setFont('helvetica', 'bold');
+      doc.setTextColor(40, 40, 40);
+      doc.text('Vendor Compliance Scores:', 14, y);
+      doc.setFont('helvetica', 'normal');
+      y += 6;
+      doc.text(scoresStr || '—', 14, y);
+      y += 8;
+
+      // Recommended vendor badge
+      if (device.recommended_vendor) {
+        doc.setTextColor(30, 130, 60);
+        doc.setFont('helvetica', 'bold');
+        doc.text(`⭐ Recommended: ${device.recommended_vendor}`, 14, y);
+        doc.setTextColor(40, 40, 40);
+        y += 7;
+      }
+
+      // Comparison table
+      const { columns, rows } = device;
+      const deviceOfferFiles = offer_files; // vendor filename list
+
+      // For vendor columns: embed [STATUS] in the cell text for PDF readability
+      const tableBody = rows.map(row =>
+        columns.map(col => {
+          const val = row[col] ?? '—';
+          if (deviceOfferFiles.includes(col)) {
+            const status = row[`${col}_status`];
+            if (status) return `${val}\n[${status}]`;
+          }
+          return val;
+        })
+      );
+
+      // Build per-column styles: Parameter bold, Specification blue, Notes wider
+      const colStyles = {
+        0: { fontStyle: 'bold', cellWidth: 42 },
+        [columns.length - 1]: { cellWidth: 52 },
+      };
+      columns.forEach((col, idx) => {
+        if (col === 'Specification') {
+          colStyles[idx] = {
+            fillColor: [219, 234, 254],
+            textColor: [29, 78, 216],
+            fontStyle: 'bold',
+            cellWidth: 38,
+          };
+        }
+      });
+
+      autoTable(doc, {
+        head:   [columns],
+        body:   tableBody,
+        startY: y,
+        margin: { left: 14, right: 14 },
+        styles: {
+          fontSize: 6.5, cellPadding: 2.5,
+          overflow: 'linebreak', valign: 'middle',
+          textColor: [40, 40, 40],
+        },
+        headStyles: {
+          fillColor: [30, 30, 30], textColor: [255, 255, 255],
+          fontStyle: 'bold', fontSize: 7,
+        },
+        columnStyles: colStyles,
+        alternateRowStyles: { fillColor: [248, 248, 248] },
+        didParseCell(data) {
+          const col = columns[data.column.index];
+          const t   = String(data.cell.raw || '');
+
+          // Vendor columns: colour by embedded status
+          if (deviceOfferFiles.includes(col) && data.section === 'body') {
+            if (t.includes('[SATISFIES]')) {
+              data.cell.styles.textColor = [22, 101, 52];
+            } else if (t.includes('[DOES NOT SATISFY]')) {
+              data.cell.styles.textColor = [153, 27, 27];
+              data.cell.styles.fontStyle = 'bold';
+            } else if (t.includes('[NOT SPECIFIED]')) {
+              data.cell.styles.textColor = [107, 114, 128];
+            } else if (t.includes('[INFORMATIONAL]')) {
+              data.cell.styles.textColor = [29, 78, 216];
+            }
+          }
+
+          // Notes column colouring (both legacy emoji and new keyword patterns)
+          if (col === 'Notes' && data.section === 'body') {
+            if (t.startsWith('✅') || t.includes('All vendors satisfy')) {
+              data.cell.styles.textColor = [22, 101, 52];
+            } else if (t.startsWith('❌') || t.includes('Does not satisfy') || t.includes('DOES NOT SATISFY')) {
+              data.cell.styles.textColor = [153, 27, 27];
+              data.cell.styles.fontStyle = 'bold';
+            } else if (t.startsWith('⚠️') || t.includes('Not provided') || t.includes('NOT SPECIFIED')) {
+              data.cell.styles.textColor = [146, 64, 14];
+            } else if (t.startsWith('ℹ️') || t.includes('No spec requirement')) {
+              data.cell.styles.textColor = [29, 78, 216];
+            }
+          }
+        },
+        showHead: 'everyPage',
+      });
+
+      let finalY = doc.lastAutoTable.finalY + 8;
+      if (finalY > pageH - 38) { doc.addPage(); addBanner('Continued'); finalY = 28; }
+
+      // Conclusion box
+      const conclusionLines = doc.splitTextToSize(
+        `Conclusion: ${device.conclusion}`, pageW - 30
+      );
+      const boxH = conclusionLines.length * 5 + 14;
+      doc.setDrawColor(255, 107, 0);
+      doc.setFillColor(255, 249, 240);
+      doc.roundedRect(14, finalY, pageW - 28, boxH, 2, 2, 'FD');
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(8.5);
+      doc.setTextColor(180, 70, 0);
+      doc.text(`Device Conclusion — ${device.device_name}`, 18, finalY + 6);
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8);
+      doc.setTextColor(60, 60, 60);
+      doc.text(conclusionLines, 18, finalY + 13);
+    });
+
+    // Overall conclusion page
+    doc.addPage();
+    addBanner('AI Spec Analyzer — Overall Procurement Conclusion');
+    doc.setFontSize(11);
     doc.setFont('helvetica', 'bold');
-    doc.text('Auditor Conclusion', 18, conclusionY + 5.5);
-
-    const conclusionTextY = conclusionY + 13;
-    doc.setFontSize(8);
+    doc.setTextColor(40, 40, 40);
+    doc.text('Overall Procurement Recommendation', 14, 32);
+    doc.setFontSize(9);
     doc.setFont('helvetica', 'normal');
     doc.setTextColor(80, 80, 80);
+    doc.text(doc.splitTextToSize(overall_conclusion, pageW - 28), 14, 42);
 
-    const conclusionLines = doc.splitTextToSize(conclusion || '', pageW - 30);
-    doc.text(conclusionLines, 14, conclusionTextY);
-
-    // ── Stats footer on every page ───────────────────────────────────────
-    const totalPages = doc.internal.getNumberOfPages();
-    for (let i = 1; i <= totalPages; i++) {
+    // Page numbers footer
+    const total = doc.internal.getNumberOfPages();
+    for (let i = 1; i <= total; i++) {
       doc.setPage(i);
       doc.setFontSize(7);
       doc.setTextColor(160, 160, 160);
       doc.setFont('helvetica', 'normal');
       doc.text(
-        `Parameters: ${rows.length}   |   Documents: ${allFiles.length}   |   Page ${i} of ${totalPages}`,
-        doc.internal.pageSize.getWidth() / 2,
-        doc.internal.pageSize.getHeight() - 6,
-        { align: 'center' },
+        `Devices: ${devices.length}   |   Vendors: ${offer_files.length}   |   Page ${i} of ${total}`,
+        pageW / 2, pageH - 6, { align: 'center' },
       );
     }
 
-    // ── Save ─────────────────────────────────────────────────────────────
-    const timestamp = new Date().toISOString().slice(0, 10);
-    doc.save(`audit-report-${timestamp}.pdf`);
+    doc.save(`audit-report-${new Date().toISOString().slice(0, 10)}.pdf`);
   };
 
-  const canAnalyze = (specsFiles.length > 0 || offersFiles.length > 0) && !isAnalyzing;
+  // ── Derived stats ────────────────────────────────────────────────────
+  const totalParams = result?.devices?.reduce(
+    (s, d) => s + (d.rows?.length ?? 0), 0
+  ) ?? 0;
+  const totalMismatches = result?.devices?.reduce(
+    (s, d) => s + (d.rows?.filter(r => (r.Notes || '').startsWith('❌')).length ?? 0),
+    0
+  ) ?? 0;
 
-  // ── Render ─────────────────────────────────────────────────────────────
+  const canAnalyze =
+    specsFiles.length > 0 && offersFiles.length > 0 && !isAnalyzing;
+
+  // ── Render ───────────────────────────────────────────────────────────
   return (
     <div className="min-h-screen bg-gray-50 flex flex-col font-sans">
       <Navbar />
@@ -253,7 +292,8 @@ export default function App() {
         {/* Upload panels */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-8 mb-8">
           <FileUploader
-            title="Technical Specifications"
+            title="Device Specifications"
+            subtitle="Upload one file per device"
             accept=".csv,.pdf,.docx,.txt,.xlsx"
             maxFiles={MAX_FILES}
             files={specsFiles}
@@ -261,6 +301,7 @@ export default function App() {
           />
           <FileUploader
             title="Vendor Offers"
+            subtitle="Upload one file per vendor"
             accept=".csv,.pdf,.docx,.txt,.xlsx"
             maxFiles={MAX_FILES}
             files={offersFiles}
@@ -273,98 +314,106 @@ export default function App() {
           <button
             onClick={handleAnalyze}
             disabled={!canAnalyze}
-            className={`px-10 py-4 rounded-lg shadow-xl text-white font-bold text-lg transition-all ${
-              isAnalyzing
-                ? 'bg-gray-400 cursor-wait animate-pulse'
-                : canAnalyze
-                  ? 'bg-orange-500 hover:bg-orange-600 active:scale-95'
-                  : 'bg-gray-300 cursor-not-allowed'
-            }`}
+            className={`px-10 py-4 rounded-lg shadow-xl text-white font-bold text-lg
+              transition-all ${
+                isAnalyzing
+                  ? 'bg-gray-400 cursor-wait animate-pulse'
+                  : canAnalyze
+                    ? 'bg-orange-500 hover:bg-orange-600 active:scale-95'
+                    : 'bg-gray-300 cursor-not-allowed'
+              }`}
           >
-            {isAnalyzing ? '⚙️  Auditing…' : '📊 Generate Auditor Table'}
+            {isAnalyzing ? '⚙️  Analyzing…' : '📊 Generate Comparison Tables'}
           </button>
 
           {isAnalyzing && stage && (
             <p className="text-sm text-gray-500 animate-pulse">{stage}</p>
           )}
+          {!canAnalyze && !isAnalyzing && (
+            <p className="text-xs text-gray-400">
+              Upload at least one spec file and one vendor offer to proceed
+            </p>
+          )}
         </div>
 
         {/* Error banner */}
         {error && (
-          <div className="mb-8 bg-red-50 border border-red-200 text-red-700 rounded-xl px-6 py-4">
+          <div className="mb-8 bg-red-50 border border-red-200 text-red-700
+            rounded-xl px-6 py-4">
             <strong>Error:</strong> {error}
           </div>
         )}
 
         {/* Results */}
-        {analysisResult && (
-          <div className="animate-in fade-in duration-700 space-y-8">
+        {result && (
+          <div className="space-y-8 animate-in fade-in duration-700">
 
-            {/* Stats strip + Download button */}
+            {/* Stats row + PDF button */}
             <div className="flex items-center justify-between flex-wrap gap-4">
-              <div className="flex gap-6 flex-wrap">
-                <StatBadge
-                  label="Parameters"
-                  value={analysisResult.rows?.length ?? 0}
-                  color="orange"
-                />
-                <StatBadge
-                  label="Documents"
-                  value={(analysisResult.columns?.length ?? 2) - 2}
-                  color="blue"
-                />
-                <StatBadge
-                  label="Columns"
-                  value={analysisResult.columns?.length ?? 0}
-                  color="green"
-                />
+              <div className="flex gap-4 flex-wrap">
+                <StatBadge label="Devices"          value={result.devices?.length ?? 0}       color="blue"   />
+                <StatBadge label="Vendors"           value={result.offer_files?.length ?? 0}   color="orange" />
+                <StatBadge label="Total Parameters"  value={totalParams}                        color="green"  />
+                <StatBadge label="Mismatches"        value={totalMismatches}                    color="red"    />
               </div>
 
-              {/* ── Download PDF button ── */}
               <button
                 onClick={handleDownloadPDF}
-                className="flex items-center gap-2 px-6 py-3 rounded-lg bg-gray-800 hover:bg-gray-900 active:scale-95 text-white font-semibold shadow-lg transition-all"
+                className="flex items-center gap-2 px-6 py-3 rounded-lg bg-gray-800
+                  hover:bg-gray-900 active:scale-95 text-white font-semibold
+                  shadow-lg transition-all"
               >
-                <svg xmlns="http://www.w3.org/2000/svg" className="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-                  <polyline points="7 10 12 15 17 10"/>
-                  <line x1="12" y1="15" x2="12" y2="3"/>
-                </svg>
-                Download Report PDF
+                <DownloadIcon />
+                Download Full Report PDF
               </button>
             </div>
 
-            {/* Comparison table */}
-            <ComparisonTable data={analysisResult} />
+            {/* One section per device */}
+            {result.devices?.map((device, idx) => (
+              <DeviceSection key={device.device_name + idx} device={device} index={idx} />
+            ))}
 
-            {/* Conclusion */}
-            <div className="bg-white p-8 rounded-xl shadow-lg border border-gray-100">
+            {/* Overall conclusion */}
+            <div className="bg-white p-8 rounded-2xl shadow-lg border border-gray-100">
               <h3 className="text-xl font-bold text-gray-800 mb-4">
-                🔍 Auditor Conclusion
+                📋 Overall Procurement Conclusion
               </h3>
               <p className="text-gray-600 leading-relaxed whitespace-pre-wrap">
-                {analysisResult.conclusion}
+                {result.overall_conclusion}
               </p>
             </div>
 
           </div>
         )}
+
       </main>
     </div>
   );
 }
 
-// ── Small helper component ─────────────────────────────────────────────
+// ── Helpers ────────────────────────────────────────────────────────────
+
 function StatBadge({ label, value, color }) {
   const colors = {
     orange: 'bg-orange-50 border-orange-200 text-orange-700',
-    blue:   'bg-blue-50  border-blue-200  text-blue-700',
-    green:  'bg-green-50 border-green-200 text-green-700',
+    blue:   'bg-blue-50   border-blue-200   text-blue-700',
+    green:  'bg-green-50  border-green-200  text-green-700',
+    red:    'bg-red-50    border-red-200    text-red-700',
   };
   return (
     <div className={`border rounded-lg px-5 py-3 ${colors[color]}`}>
       <p className="text-2xl font-bold">{value}</p>
       <p className="text-xs font-medium uppercase tracking-wide">{label}</p>
     </div>
+  );
+}
+
+function DownloadIcon() {
+  return (
+    <svg xmlns="http://www.w3.org/2000/svg" className="w-5 h-5" fill="none"
+      viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+      <path strokeLinecap="round" strokeLinejoin="round"
+        d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3" />
+    </svg>
   );
 }

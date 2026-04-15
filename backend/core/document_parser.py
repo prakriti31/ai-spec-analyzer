@@ -137,7 +137,8 @@ def _parse_pdf(path: str) -> str:
                     text_parts.append(t.strip())
         return "\n\n".join(text_parts)
     except Exception as e:
-        return f"PDF parse error: {e}"
+        print(f"  ❌ PDF parse error for '{os.path.basename(path)}': {e}")
+        return ""
 
 
 def _parse_docx(path: str) -> str:
@@ -146,7 +147,8 @@ def _parse_docx(path: str) -> str:
         doc  = Document(path)
         return "\n".join(p.text for p in doc.paragraphs if p.text.strip())
     except Exception as e:
-        return f"DOCX parse error: {e}"
+        print(f"  ❌ DOCX parse error for '{os.path.basename(path)}': {e}")
+        return ""
 
 
 def _parse_xlsx(path: str) -> str:
@@ -162,7 +164,8 @@ def _parse_xlsx(path: str) -> str:
                     lines.append("  |  ".join(cells))
         return "\n".join(lines)
     except Exception as e:
-        return f"XLSX parse error: {e}"
+        print(f"  ❌ XLSX parse error for '{os.path.basename(path)}': {e}")
+        return ""
 
 
 # ── Public API ─────────────────────────────────────────────────────────
