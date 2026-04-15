@@ -142,6 +142,14 @@ export default function App() {
       const { columns, rows } = device;
       const deviceOfferFiles = offer_files; // vendor filename list
 
+      // Strip emoji from Notes (jsPDF Helvetica can't render Unicode emoji)
+      const stripEmoji = (text) =>
+        String(text)
+          .replace(/✅\s?/g, '')
+          .replace(/❌\s?/g, '')
+          .replace(/⚠️\s?/g, '')
+          .replace(/ℹ️\s?/g, '');
+
       // For vendor columns: embed [STATUS] in the cell text for PDF readability
       const tableBody = rows.map(row =>
         columns.map(col => {
@@ -150,6 +158,7 @@ export default function App() {
             const status = row[`${col}_status`];
             if (status) return `${val}\n[${status}]`;
           }
+          if (col === 'Notes') return stripEmoji(val);
           return val;
         })
       );
@@ -204,16 +213,16 @@ export default function App() {
             }
           }
 
-          // Notes column colouring (both legacy emoji and new keyword patterns)
+          // Notes column colouring — keyword-based (emojis stripped for PDF)
           if (col === 'Notes' && data.section === 'body') {
-            if (t.startsWith('✅') || t.includes('All vendors satisfy')) {
+            if (t.includes('All vendors satisfy')) {
               data.cell.styles.textColor = [22, 101, 52];
-            } else if (t.startsWith('❌') || t.includes('Does not satisfy') || t.includes('DOES NOT SATISFY')) {
+            } else if (t.includes('Does not satisfy') || t.includes('DOES NOT SATISFY')) {
               data.cell.styles.textColor = [153, 27, 27];
               data.cell.styles.fontStyle = 'bold';
-            } else if (t.startsWith('⚠️') || t.includes('Not provided') || t.includes('NOT SPECIFIED')) {
+            } else if (t.includes('Not provided') || t.includes('Not documented') || t.includes('NOT SPECIFIED')) {
               data.cell.styles.textColor = [146, 64, 14];
-            } else if (t.startsWith('ℹ️') || t.includes('No spec requirement')) {
+            } else if (t.includes('No spec requirement') || t.includes('INFORMATIONAL')) {
               data.cell.styles.textColor = [29, 78, 216];
             }
           }

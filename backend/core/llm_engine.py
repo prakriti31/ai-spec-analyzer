@@ -900,20 +900,23 @@ def generate_device_conclusion(
     Compute satisfaction scores and generate a per-device conclusion.
     Scores are based on SATISFIES status; narrative is written by the LLM.
     """
-    # ── Satisfaction scores (SATISFIES / total with a spec requirement) ──
+    # ── Satisfaction scores ──────────────────────────────────────────────
+    # Primary metric: SATISFIES / (SATISFIES + DOES_NOT_SATISFY)
+    # i.e. "of parameters where a clear verdict was reached, what % satisfied?"
+    # Falls back to 0 when no comparisons could be made.
     compliance_scores: Dict[str, float] = {}
     for vendor in offer_files:
-        satisfied = 0
-        total     = 0
-        for row in rows:
-            spec_val = row.get("Specification") or row.get(spec_file, "—")
-            if _is_missing(spec_val):
-                continue
-            total += 1
-            if row.get(f"{vendor}_status") == SATISFIES:
-                satisfied += 1
+        satisfied = sum(
+            1 for row in rows
+            if row.get(f"{vendor}_status") == SATISFIES
+        )
+        failed = sum(
+            1 for row in rows
+            if row.get(f"{vendor}_status") == DOES_NOT_SATISFY
+        )
+        verdict_total = satisfied + failed
         compliance_scores[vendor] = round(
-            (satisfied / total * 100) if total > 0 else 0, 1
+            (satisfied / verdict_total * 100) if verdict_total > 0 else 0.0, 1
         )
 
     # ── Pros / Cons ───────────────────────────────────────────────────────
