@@ -61,11 +61,47 @@ function getNoteClass(text) {
   return 'text-gray-600';
 }
 
+// ── Range fit progress bar ─────────────────────────────────────────────
+
+function RangeFitBar({ pct }) {
+  const color =
+    pct >= 100 ? 'bg-green-500' :
+    pct >= 60  ? 'bg-yellow-500' :
+                 'bg-red-500';
+  return (
+    <div className="mt-1 w-full min-w-[80px]">
+      <div className="flex items-center justify-between mb-0.5">
+        <span className="text-[9px] text-gray-500 font-medium">Range fit</span>
+        <span className="text-[9px] font-bold text-gray-700">{pct}%</span>
+      </div>
+      <div className="w-full bg-gray-200 rounded-full h-1">
+        <div
+          className={`h-1 rounded-full transition-all ${color}`}
+          style={{ width: `${Math.min(pct, 100)}%` }}
+        />
+      </div>
+    </div>
+  );
+}
+
+// ── Empty-row detection ────────────────────────────────────────────────
+
+const _MISSING = new Set(['—', '-', 'n/a', 'na', 'none', 'null', 'not specified', 'tbd', '']);
+
+function isEmptyRow(row, offerFiles) {
+  const specEmpty    = _MISSING.has((row['Specification'] ?? '—').toLowerCase());
+  const vendorsEmpty = offerFiles.every(v => _MISSING.has((row[v] ?? '—').toLowerCase()));
+  return specEmpty && vendorsEmpty;
+}
+
 // ── Main component ─────────────────────────────────────────────────────
 
 export default function ComparisonTable({ data, offerFiles = [] }) {
-  const cols = data?.columns || [];
-  const rows = data?.rows    || [];
+  const cols    = data?.columns || [];
+  const rawRows = data?.rows    || [];
+
+  // Safety-net: drop rows the backend already filtered but may have slipped through
+  const rows = rawRows.filter(row => !isEmptyRow(row, offerFiles));
 
   if (cols.length === 0) return null;
 
@@ -114,12 +150,13 @@ export default function ComparisonTable({ data, offerFiles = [] }) {
                   className={`border-b border-gray-200 transition-colors hover:brightness-95 ${rowBg}`}
                 >
                   {cols.map((col, j) => {
-                    const isParam  = j === 0;
-                    const isSpec   = col === 'Specification';
-                    const isVendor = offerSet.has(col);
-                    const isNotes  = col === 'Notes';
-                    const cellVal  = row[col] ?? '—';
-                    const status   = isVendor ? row[`${col}_status`] : undefined;
+                    const isParam   = j === 0;
+                    const isSpec    = col === 'Specification';
+                    const isVendor  = offerSet.has(col);
+                    const isNotes   = col === 'Notes';
+                    const cellVal   = row[col] ?? '—';
+                    const status    = isVendor ? row[`${col}_status`]  : undefined;
+                    const rangeFit  = isVendor ? row[`${col}_range_fit`] : undefined;
 
                     return (
                       <td
@@ -146,6 +183,7 @@ export default function ComparisonTable({ data, offerFiles = [] }) {
                               {cellVal}
                             </span>
                             <StatusBadge status={status} />
+                            {rangeFit !== undefined && <RangeFitBar pct={rangeFit} />}
                           </div>
                         ) : (
                           <span className="text-sm leading-snug">{cellVal}</span>

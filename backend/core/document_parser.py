@@ -114,18 +114,72 @@ def _parse_csv(path: str) -> str:
 
 
 def _parse_pdf(path: str) -> str:
+    """
+    Parse a PDF using pdfplumber.  For each page, structured table rows are
+    extracted first (producing clean 'key: value' lines the LLM can parse
+    reliably); plain text is appended for non-table content.
+    Falls back to pypdf when pdfplumber is not installed.
+    """
     try:
         import pdfplumber
-        pages = []
+
+        all_lines: list = []
+
         with pdfplumber.open(path) as pdf:
             for page in pdf.pages:
-                text = page.extract_text()
-                if text:
-                    pages.append(text.strip())
-        return "\n\n".join(pages)
+                page_lines: list = []
+
+                # 1. Structured table extraction — best for spec sheets
+                try:
+                    tables = page.extract_tables() or []
+                except Exception:
+                    tables = []
+
+                for table in tables:
+                    for row in table:
+                        cells = [
+                            str(c).strip()
+                            for c in row
+                            if c is not None and str(c).strip()
+                        ]
+                        if len(cells) == 2:
+                            page_lines.append(f"{cells[0]}: {cells[1]}")
+                        elif len(cells) > 2:
+                            page_lines.append(
+                                f"{cells[0]}: {'  |  '.join(cells[1:])}"
+                            )
+                        elif cells:
+                            page_lines.append(cells[0])
+
+                # 2. Plain text for non-table content
+                try:
+                    text = page.extract_text() or ""
+                except Exception:
+                    text = ""
+
+                if text.strip():
+                    if not tables:
+                        # No tables found on this page — use full text
+                        page_lines.append(text.strip())
+                    else:
+                        # Tables already captured; add non-blank, non-page-number lines
+                        for line in text.splitlines():
+                            line = line.strip()
+                            if line and not line.isdigit():
+                                page_lines.append(line)
+
+                if page_lines:
+                    all_lines.extend(page_lines)
+                    all_lines.append("")  # blank separator between pages
+
+        result = "\n".join(all_lines).strip()
+        if result:
+            return result
+
     except ImportError:
         pass
 
+    # pypdf fallback
     try:
         import pypdf
         text_parts = []

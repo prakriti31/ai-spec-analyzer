@@ -27,8 +27,8 @@ MODEL      = os.environ.get("AUDITOR_MODEL",      "llama3.1:8b")
 NUM_CTX    = int(os.environ.get("AUDITOR_NUM_CTX",    8192))
 NUM_PREDICT= int(os.environ.get("AUDITOR_NUM_PREDICT", 4096))
 NUM_THREAD = int(os.environ.get("AUDITOR_NUM_THREAD",  max(1, (os.cpu_count() or 4) - 1)))
-FUZZY_THRESHOLD      = float(os.environ.get("AUDITOR_FUZZY_THRESHOLD", 0.82))
-FUZZY_CELL_MIN       = float(os.environ.get("AUDITOR_FUZZY_CELL_MIN",  0.75))
+FUZZY_THRESHOLD      = float(os.environ.get("AUDITOR_FUZZY_THRESHOLD", 0.65))
+FUZZY_CELL_MIN       = float(os.environ.get("AUDITOR_FUZZY_CELL_MIN",  0.60))
 EXTRACT_RETRIES      = int(os.environ.get("AUDITOR_EXTRACT_RETRIES",   3))
 COMPLIANCE_BATCH_SIZE = int(os.environ.get("AUDITOR_COMPLIANCE_BATCH", 20))
 
@@ -181,20 +181,23 @@ Device Specification: {device_name}
 Vendor Offers Evaluated: {offer_files}
 Total Parameters Compared: {total_params}
 
-Vendor Satisfaction Scores (percentage of spec parameters the vendor SATISFIES):
+Vendor Compliance Scores (weighted: range parameters use % coverage, binary parameters use 0 or 100):
 {compliance_scores}
 
-Key Parameters Where Vendors DOES NOT SATISFY the Specification:
+Range Coverage Details (where the spec defined a numeric range, vendor coverage % is shown):
+{range_fit_details}
+
+Key Parameters Where Vendors DO NOT SATISFY the Specification:
 {top_mismatches}
 
 Write a professional 3-5 sentence audit conclusion that:
 1. Identifies the best-matching vendor and the specific reasons it leads
-2. Highlights the most critical non-compliance issues for each vendor
+2. Highlights the most critical non-compliance issues for each vendor, including partial range coverage where relevant
 3. Provides a clear procurement recommendation with technical justification
 
 Return ONLY this JSON object — no extra text, no markdown:
 {{"conclusion": "Your conclusion text here.", "recommended_vendor": "exact filename of best-matching vendor"}}""",
-    input_variables=["device_name", "offer_files", "total_params", "compliance_scores", "top_mismatches"],
+    input_variables=["device_name", "offer_files", "total_params", "compliance_scores", "top_mismatches", "range_fit_details"],
 )
 
 
@@ -533,6 +536,36 @@ def _ft_to_m(val: float) -> float:
     return val * 0.3048
 
 
+def _calc_range_fit_pct(spec_val: str, vendor_val: str) -> Optional[float]:
+    """
+    Returns 0-100 % of the spec range that the vendor covers.
+    Only computed when the spec itself defines a numeric range.
+
+    • Spec range + vendor range  → overlap / spec_span × 100 (capped at 100)
+    • Spec range + vendor point  → 100.0 if inside spec range, else 0.0
+    • Spec is not a range        → None (not applicable)
+    """
+    s_range = _parse_range(spec_val)
+    if s_range is None:
+        return None
+    slo, shi = s_range
+    spec_span = shi - slo
+    if spec_span <= 0:
+        return None
+
+    v_range = _parse_range(vendor_val)
+    if v_range is not None:
+        vlo, vhi = v_range
+        overlap = max(0.0, min(shi, vhi) - max(slo, vlo))
+        return round(min(overlap / spec_span * 100.0, 100.0), 1)
+
+    v_nums = _parse_numbers(vendor_val)
+    if v_nums:
+        return 100.0 if slo <= v_nums[0] <= shi else 0.0
+
+    return None
+
+
 def _rule_check_compliance(spec_val: str, vendor_val: str) -> Optional[str]:
     """
     Fast rule-based compliance check.
@@ -674,6 +707,10 @@ def check_all_compliance(
                 })
                 cell_map[item_id] = (row_idx, vendor)
                 item_id += 1
+            # Store range fit % whenever the spec defines a numeric range
+            fit = _calc_range_fit_pct(spec_val, vendor_val)
+            if fit is not None:
+                row[f"{vendor}_range_fit"] = fit
 
     total    = len(rows) * len(offer_files)
     by_rules = total - len(llm_queue)
@@ -736,28 +773,37 @@ def generate_compliance_notes(
     failing    = [v for v, s in statuses.items() if s == DOES_NOT_SATISFY]
     not_spec   = [v for v, s in statuses.items() if s == NOT_SPECIFIED]
 
-    def short(names):
-        return [os.path.splitext(n)[0][:20] for n in names]
+    def short(name: str) -> str:
+        return os.path.splitext(name)[0][:20]
+
+    def short_list(names):
+        return [short(n) for n in names]
+
+    def fit_tag(vendor: str) -> str:
+        fit = row.get(f"{vendor}_range_fit")
+        return f" ({fit}% range)" if fit is not None else ""
 
     if not satisfying and not failing:
         return f"⚠️ Spec: {spec_val} | Not provided by any vendor"
 
     if satisfying and not failing:
-        suffix = (f" | ⚠️ Not provided: {', '.join(short(not_spec))}" if not_spec else "")
-        return f"✅ All vendors satisfy — Spec: {spec_val}" + suffix
+        sat_str = ", ".join(short(v) + fit_tag(v) for v in satisfying)
+        suffix  = (f" | ⚠️ Not provided: {', '.join(short_list(not_spec))}" if not_spec else "")
+        return f"✅ All vendors satisfy — Spec: {spec_val} | {sat_str}" + suffix
 
     if not satisfying and failing:
-        suffix = (f" | ⚠️ Not provided: {', '.join(short(not_spec))}" if not_spec else "")
-        return f"❌ Does not satisfy: {', '.join(short(failing))} — Spec: {spec_val}" + suffix
+        fail_str = ", ".join(short(v) + fit_tag(v) for v in failing)
+        suffix   = (f" | ⚠️ Not provided: {', '.join(short_list(not_spec))}" if not_spec else "")
+        return f"❌ Does not satisfy: {fail_str} — Spec: {spec_val}" + suffix
 
     # Mixed
     parts = [f"Spec: {spec_val}"]
     if satisfying:
-        parts.append(f"✅ {', '.join(short(satisfying))}")
+        parts.append("✅ " + ", ".join(short(v) + fit_tag(v) for v in satisfying))
     if failing:
-        parts.append(f"❌ {', '.join(short(failing))}")
+        parts.append("❌ " + ", ".join(short(v) + fit_tag(v) for v in failing))
     if not_spec:
-        parts.append(f"⚠️ Not provided: {', '.join(short(not_spec))}")
+        parts.append(f"⚠️ Not provided: {', '.join(short_list(not_spec))}")
     return " | ".join(parts)
 
 
@@ -799,49 +845,67 @@ def build_comparison_table_multi(
     columns = ["Parameter", "Specification"] + offer_files + ["Notes"]
     rows: List[Dict[str, str]] = []
 
-    for canonical in canonical_params:
-        row: Dict[str, str] = {"Parameter": canonical}
+    spec_params = extracted_data.get(spec_filename, [])
+    print(f"  📋 Spec '{spec_filename}': {len(spec_params)} extracted parameters")
 
-        # ── Spec value → "Specification" column ─────────────────────────
-        spec_params = extracted_data.get(spec_filename, [])
-        spec_value  = "—"
-        for p in spec_params:
+    def _lookup_value(params: List[Dict[str, str]], canonical: str) -> str:
+        """
+        Look up the value for `canonical` in `params`.
+
+        Phase 1 — exact match via name_mapping canonical.
+        Phase 2 — fuzzy on original parameter name vs canonical.
+        Phase 3 — fuzzy on mapped canonical vs canonical (catches
+                   cases where the canonical was renamed to a longer
+                   vendor term but the spec still maps to the same group).
+
+        Uses _is_missing() throughout for consistent missing-value handling.
+        """
+        # Phase 1: canonical key equality
+        for p in params:
             mapped = name_mapping.get(p["name"].strip(), p["name"].strip())
             if mapped.lower() == canonical.lower():
                 v = str(p["value"]).strip()
-                spec_value = v if v and v.lower() not in ("", "none", "null", "n/a") else "—"
-                break
-        if spec_value == "—":
-            best_score = FUZZY_CELL_MIN
-            for p in spec_params:
-                score = string_similarity(p["name"], canonical)
-                if score > best_score:
-                    best_score = score
-                    v = str(p["value"]).strip()
-                    spec_value = v if v and v.lower() not in ("", "none", "null", "n/a") else "—"
+                return v if not _is_missing(v) else "—"
 
-        row["Specification"] = spec_value
-
-        # ── Vendor values ─────────────────────────────────────────────────
-        for filename in offer_files:
-            params = extracted_data.get(filename, [])
-            value  = "—"
+        # Phase 1.5: word-token containment
+        # Catches pairs like "Temperature" ↔ "Operating Temperature" that fall
+        # below the fuzzy threshold but share all significant tokens.
+        c_sig = {w for w in re.split(r'\W+', canonical.lower()) if len(w) >= 4}
+        if c_sig:
+            token_candidates = []
             for p in params:
-                mapped = name_mapping.get(p["name"].strip(), p["name"].strip())
-                if mapped.lower() == canonical.lower():
+                n_sig = {w for w in re.split(r'\W+', p["name"].strip().lower()) if len(w) >= 4}
+                if n_sig and (n_sig.issubset(c_sig) or c_sig.issubset(n_sig)):
                     v = str(p["value"]).strip()
-                    value = v if v and v.lower() not in ("", "none", "null", "n/a") else "—"
-                    break
-            if value == "—":
-                best_score = FUZZY_CELL_MIN
-                for p in params:
-                    score = string_similarity(p["name"], canonical)
-                    if score > best_score:
-                        best_score = score
-                        v = str(p["value"]).strip()
-                        value = v if v and v.lower() not in ("", "none", "null", "n/a") else "—"
-            row[filename] = value
+                    if not _is_missing(v):
+                        token_candidates.append((string_similarity(p["name"], canonical), v))
+            if token_candidates:
+                return max(token_candidates)[1]
 
+        # Phase 2 & 3: fuzzy fallback
+        best_score = FUZZY_CELL_MIN
+        best_val   = "—"
+        for p in params:
+            orig   = p["name"].strip()
+            mapped = name_mapping.get(orig, orig)
+            score  = max(
+                string_similarity(orig,   canonical),
+                string_similarity(mapped, canonical),
+            )
+            if score > best_score:
+                v = str(p["value"]).strip()
+                if not _is_missing(v):
+                    best_score = score
+                    best_val   = v
+        return best_val
+
+    for canonical in canonical_params:
+        row: Dict[str, str] = {"Parameter": canonical}
+        row["Specification"] = _lookup_value(spec_params, canonical)
+        for filename in offer_files:
+            row[filename] = _lookup_value(
+                extracted_data.get(filename, []), canonical
+            )
         row["Notes"] = ""   # filled after check_all_compliance()
         rows.append(row)
 
@@ -901,22 +965,32 @@ def generate_device_conclusion(
     Scores are based on SATISFIES status; narrative is written by the LLM.
     """
     # ── Satisfaction scores ──────────────────────────────────────────────
-    # Primary metric: SATISFIES / (SATISFIES + DOES_NOT_SATISFY)
-    # i.e. "of parameters where a clear verdict was reached, what % satisfied?"
-    # Falls back to 0 when no comparisons could be made.
-    compliance_scores: Dict[str, float] = {}
+    # For binary parameters: SATISFIES = 100 pts, DOES_NOT_SATISFY = 0 pts.
+    # For range parameters: use the actual range_fit % (0-100) for partial credit.
+    compliance_scores:  Dict[str, float]      = {}
+    range_fit_summary:  Dict[str, List[str]]  = {v: [] for v in offer_files}
+
     for vendor in offer_files:
-        satisfied = sum(
-            1 for row in rows
-            if row.get(f"{vendor}_status") == SATISFIES
-        )
-        failed = sum(
-            1 for row in rows
-            if row.get(f"{vendor}_status") == DOES_NOT_SATISFY
-        )
-        verdict_total = satisfied + failed
+        score_sum = 0.0
+        count     = 0
+        for row in rows:
+            status = row.get(f"{vendor}_status")
+            if status not in (SATISFIES, DOES_NOT_SATISFY):
+                continue
+            fit_pct = row.get(f"{vendor}_range_fit")
+            if fit_pct is not None:
+                score_sum += fit_pct
+                count     += 1
+                param    = row.get("Parameter", "")
+                spec_val = row.get("Specification", "—")
+                range_fit_summary[vendor].append(
+                    f"{param} (spec: {spec_val}): {fit_pct}% range coverage"
+                )
+            else:
+                score_sum += 100.0 if status == SATISFIES else 0.0
+                count     += 1
         compliance_scores[vendor] = round(
-            (satisfied / verdict_total * 100) if verdict_total > 0 else 0.0, 1
+            score_sum / count if count > 0 else 0.0, 1
         )
 
     # ── Pros / Cons ───────────────────────────────────────────────────────
@@ -945,14 +1019,22 @@ def generate_device_conclusion(
     try:
         chain      = device_conclusion_prompt | llm
         scores_str = "\n".join(
-            f"  {v}: {s}% of parameters satisfy"
+            f"  {v}: {s}% weighted compliance score"
             for v, s in compliance_scores.items()
         )
+        range_lines: List[str] = []
+        for vendor, items in range_fit_summary.items():
+            if items:
+                range_lines.append(f"  {vendor}:")
+                range_lines.extend(f"    - {it}" for it in items[:8])
+        range_fit_str = "\n".join(range_lines) if range_lines else "None"
+
         raw = chain.invoke({
             "device_name":       device_name,
             "offer_files":       ", ".join(offer_files),
             "total_params":      len(rows),
             "compliance_scores": scores_str,
+            "range_fit_details": range_fit_str,
             "top_mismatches":    json.dumps(mismatches[:20], ensure_ascii=False),
         })
         parsed = parse_json_safely(raw)
@@ -1220,7 +1302,17 @@ def analyze_multi_device(specs: List[dict], offers: List[dict]) -> dict:
         # Generate Notes from compliance statuses
         for row in rows:
             row["Notes"] = generate_compliance_notes(row, offer_files)
-        print("✅ Compliance checks and notes complete.")
+
+        # Drop rows where every data column is empty — covers:
+        #   (a) spec mentioned but no vendor offers it
+        #   (b) completely empty rows (spec "—" AND all vendors "—")
+        before = len(rows)
+        rows = [
+            row for row in rows
+            if any(not _is_missing(row.get(v, "—")) for v in offer_files)
+        ]
+        print(f"✅ Compliance done — removed {before - len(rows)} empty rows "
+              f"({len(rows)} rows remaining).")
 
         # Generate per-device conclusion + scores + pros/cons
         print(f"\n📝 Generating conclusion for '{spec_doc['filename']}'...")
