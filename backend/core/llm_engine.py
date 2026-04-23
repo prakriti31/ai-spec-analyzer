@@ -24,13 +24,14 @@ class ExtractedDoc(BaseModel):
 # -----------------------------------------------------------------------
 
 MODEL      = os.environ.get("AUDITOR_MODEL",      "llama3.1:8b")
-NUM_CTX    = int(os.environ.get("AUDITOR_NUM_CTX",    8192))
-NUM_PREDICT= int(os.environ.get("AUDITOR_NUM_PREDICT", 4096))
+NUM_CTX    = int(os.environ.get("AUDITOR_NUM_CTX",    16384))
+NUM_PREDICT= int(os.environ.get("AUDITOR_NUM_PREDICT", 8192))
 NUM_THREAD = int(os.environ.get("AUDITOR_NUM_THREAD",  max(1, (os.cpu_count() or 4) - 1)))
 FUZZY_THRESHOLD      = float(os.environ.get("AUDITOR_FUZZY_THRESHOLD", 0.65))
 FUZZY_CELL_MIN       = float(os.environ.get("AUDITOR_FUZZY_CELL_MIN",  0.60))
 EXTRACT_RETRIES      = int(os.environ.get("AUDITOR_EXTRACT_RETRIES",   3))
 COMPLIANCE_BATCH_SIZE = int(os.environ.get("AUDITOR_COMPLIANCE_BATCH", 20))
+CHUNK_CHARS          = int(os.environ.get("AUDITOR_CHUNK_CHARS",       5000))
 
 # Compliance status constants
 SATISFIES        = "SATISFIES"
@@ -291,33 +292,98 @@ def parse_json_safely(raw) -> Optional[dict]:
 # Extraction with Retry
 # -----------------------------------------------------------------------
 
-def extract_parameters(doc: dict, retries: int = EXTRACT_RETRIES) -> List[Dict[str, str]]:
-    cleaned = sanitise_text(doc["content"])
-    print(f"\n  📝 Content preview (first 400 chars):\n  {cleaned[:400]}\n")
-    chain = extract_prompt | llm
+def _split_into_chunks(text: str, max_chars: int = CHUNK_CHARS) -> List[str]:
+    """Split text into chunks ≤ max_chars, splitting on line boundaries."""
+    lines  = text.split('\n')
+    chunks: List[str] = []
+    buf:    List[str] = []
+    buf_len = 0
 
+    for line in lines:
+        line_len = len(line) + 1  # +1 for the newline
+        if buf_len + line_len > max_chars and buf:
+            chunks.append('\n'.join(buf))
+            buf     = [line]
+            buf_len = line_len
+        else:
+            buf.append(line)
+            buf_len += line_len
+
+    if buf:
+        chunks.append('\n'.join(buf))
+
+    return chunks or [text]
+
+
+def _extract_from_chunk(
+    chunk: str,
+    filename: str,
+    retries: int = EXTRACT_RETRIES,
+) -> List[Dict[str, str]]:
+    """Extract parameters from a single text chunk with retry."""
+    chain = extract_prompt | llm
     for attempt in range(1, retries + 1):
         try:
-            raw = chain.invoke({"document": cleaned, "filename": doc["filename"]})
-            print(f"  [attempt {attempt}] raw output preview: {str(raw)[:300]}")
+            raw    = chain.invoke({"document": chunk, "filename": filename})
             parsed = parse_json_safely(raw)
             if parsed is None:
-                raise ValueError("Could not parse JSON from LLM output")
+                raise ValueError("Could not parse JSON")
             params = parsed.get("parameters", [])
-            valid = [
+            valid  = [
                 p for p in params
                 if isinstance(p, dict) and "name" in p and "value" in p
                 and str(p["name"]).strip()
             ]
-            if len(valid) == 0:
-                raise ValueError(f"Parsed JSON has 0 valid parameters (raw count: {len(params)})")
-            print(f"  ✅ Extracted {len(valid)} parameters from '{doc['filename']}'")
+            if not valid:
+                raise ValueError(f"0 valid parameters (raw count: {len(params)})")
             return valid
         except Exception as e:
-            print(f"  ⚠️  Attempt {attempt}/{retries} failed for '{doc['filename']}': {e}")
-
-    print(f"  ❌ All {retries} attempts failed for '{doc['filename']}'. Returning empty list.")
+            print(f"  ⚠️  Attempt {attempt}/{retries} failed ({filename}): {e}")
     return []
+
+
+def extract_parameters(doc: dict, retries: int = EXTRACT_RETRIES) -> List[Dict[str, str]]:
+    """
+    Extract all technical parameters from a document.
+
+    Large documents are split into CHUNK_CHARS-sized pieces so that
+    the LLM never sees a truncated context window. Parameters from all
+    chunks are merged; duplicates (same name, case-insensitive) are
+    dropped, preferring the first non-missing value seen.
+    """
+    cleaned = sanitise_text(doc["content"])
+    print(f"\n  📝 '{doc['filename']}' — {len(cleaned)} chars total")
+
+    chunks = _split_into_chunks(cleaned)
+    if len(chunks) > 1:
+        print(f"  📦 Split into {len(chunks)} chunks ({CHUNK_CHARS} chars each)")
+
+    all_params: List[Dict[str, str]] = []
+    seen_lower: set = set()
+
+    for i, chunk in enumerate(chunks, 1):
+        label = (
+            f"{doc['filename']} [part {i}/{len(chunks)}]"
+            if len(chunks) > 1
+            else doc["filename"]
+        )
+        print(f"  🔍 Extracting chunk {i}/{len(chunks)} ({len(chunk)} chars)…")
+        params = _extract_from_chunk(chunk, label, retries)
+
+        added = 0
+        for p in params:
+            name_key = p["name"].strip().lower()
+            if name_key not in seen_lower:
+                all_params.append(p)
+                seen_lower.add(name_key)
+                added += 1
+
+        print(f"  ✅ Chunk {i}: {len(params)} extracted, {added} new (total: {len(all_params)})")
+
+    if not all_params:
+        print(f"  ❌ All extraction attempts failed for '{doc['filename']}'.")
+
+    return all_params
 
 
 # -----------------------------------------------------------------------
