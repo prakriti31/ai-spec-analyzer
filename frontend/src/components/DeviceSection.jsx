@@ -1,101 +1,153 @@
 import React, { useState } from 'react';
-import { ChevronDown, ChevronUp, Award } from 'lucide-react';
+import { ChevronDown, ChevronUp, Award, CheckCircle2, XCircle, AlertCircle, TrendingUp } from 'lucide-react';
 import ComparisonTable from './ComparisonTable';
 
-// ── Compliance badge per vendor ────────────────────────────────────────
-function ComplianceBadge({ vendor, score, isRecommended }) {
-  const tier =
-    score >= 80 ? 'green' :
-    score >= 55 ? 'yellow' :
-                  'red';
+// ── Score tier helpers ─────────────────────────────────────────────────
+function scoreTier(score) {
+  if (score >= 80) return 'green';
+  if (score >= 55) return 'yellow';
+  return 'red';
+}
 
-  const styles = {
-    green:  'bg-green-50  border-green-300  text-green-800',
-    yellow: 'bg-yellow-50 border-yellow-300 text-yellow-800',
-    red:    'bg-red-50    border-red-300    text-red-800',
-  };
-  const barColor = {
-    green:  'bg-green-500',
-    yellow: 'bg-yellow-500',
-    red:    'bg-red-500',
-  };
+const TIER_STYLES = {
+  green:  { card: 'border-emerald-200 bg-emerald-50/60', bar: 'bg-emerald-500', score: 'text-emerald-700', ring: 'ring-emerald-400' },
+  yellow: { card: 'border-amber-200   bg-amber-50/60',   bar: 'bg-amber-400',   score: 'text-amber-700',   ring: 'ring-amber-400'   },
+  red:    { card: 'border-red-200     bg-red-50/60',      bar: 'bg-red-500',     score: 'text-red-700',     ring: 'ring-red-400'     },
+};
+
+// ── Circular progress ring ─────────────────────────────────────────────
+function ScoreRing({ score, size = 56 }) {
+  const tier   = scoreTier(score);
+  const radius = (size - 8) / 2;
+  const circ   = 2 * Math.PI * radius;
+  const dash   = (score / 100) * circ;
+  const color  = tier === 'green' ? '#10b981' : tier === 'yellow' ? '#f59e0b' : '#ef4444';
 
   return (
-    <div
-      className={`relative border-2 rounded-xl p-4 min-w-[170px] max-w-[220px]
-        ${styles[tier]} ${isRecommended ? 'ring-2 ring-offset-2 ring-green-400' : ''}`}
-    >
+    <svg width={size} height={size} className="-rotate-90">
+      <circle cx={size/2} cy={size/2} r={radius} fill="none"
+        stroke="#e2e8f0" strokeWidth="5" />
+      <circle cx={size/2} cy={size/2} r={radius} fill="none"
+        stroke={color} strokeWidth="5"
+        strokeDasharray={`${dash} ${circ}`}
+        strokeLinecap="round"
+        style={{ transition: 'stroke-dasharray 0.6s ease' }}
+      />
+    </svg>
+  );
+}
+
+// ── Vendor compliance card ─────────────────────────────────────────────
+function VendorScoreCard({ vendor, score, isRecommended }) {
+  const tier = scoreTier(score);
+  const t    = TIER_STYLES[tier];
+  const shortName = vendor.replace(/\.[^/.]+$/, '');
+
+  return (
+    <div className={`relative border rounded-xl p-4 min-w-[160px]
+      transition-all hover:shadow-md ${t.card}
+      ${isRecommended ? `ring-2 ring-offset-2 ${t.ring}` : ''}`}>
+
       {isRecommended && (
-        <div className="absolute -top-3 left-1/2 -translate-x-1/2 whitespace-nowrap
-          bg-green-500 text-white text-[10px] font-bold px-3 py-0.5 rounded-full
-          flex items-center gap-1">
-          <Award className="w-3 h-3" /> BEST MATCH
+        <div className="absolute -top-2.5 left-1/2 -translate-x-1/2 whitespace-nowrap
+          flex items-center gap-1 bg-emerald-500 text-white text-[9px] font-bold
+          px-2.5 py-0.5 rounded-full shadow-sm">
+          <Award className="w-2.5 h-2.5" />
+          BEST MATCH
         </div>
       )}
-      <div className="text-3xl font-bold mt-1">{score}%</div>
-      {/* progress bar */}
-      <div className="w-full bg-gray-200 rounded-full h-1.5 mt-2 mb-2">
-        <div
-          className={`h-1.5 rounded-full transition-all ${barColor[tier]}`}
-          style={{ width: `${Math.min(score, 100)}%` }}
-        />
+
+      <div className="flex items-center gap-3">
+        <div className="relative flex items-center justify-center shrink-0">
+          <ScoreRing score={score} size={52} />
+          <span className={`absolute text-[13px] font-bold rotate-90 ${t.score}`}>
+            {score}%
+          </span>
+        </div>
+        <div className="min-w-0">
+          <p className="text-[11px] font-bold text-slate-700 truncate" title={vendor}>
+            {shortName}
+          </p>
+          <p className="text-[10px] text-slate-400 mt-0.5">compliance</p>
+          <div className="w-full bg-white/70 rounded-full h-1 mt-1.5">
+            <div className={`h-1 rounded-full transition-all ${t.bar}`}
+              style={{ width: `${Math.min(score, 100)}%` }} />
+          </div>
+        </div>
       </div>
-      <div className="text-xs font-semibold truncate" title={vendor}>{vendor}</div>
-      <div className="text-xs opacity-60 mt-0.5">compliance score</div>
     </div>
   );
 }
 
-// ── Pros / Cons card per vendor ────────────────────────────────────────
-function VendorCard({ vendor, pros, cons }) {
+// ── Vendor pro/con analysis card ───────────────────────────────────────
+function VendorAnalysisCard({ vendor, pros, cons }) {
   const hasPros = pros?.length > 0;
   const hasCons = cons?.length > 0;
   if (!hasPros && !hasCons) return null;
+  const shortName = vendor.replace(/\.[^/.]+$/, '');
 
   return (
-    <div className="bg-white border border-gray-200 rounded-xl p-4 shadow-sm flex flex-col gap-3">
-      <h5
-        className="font-bold text-gray-800 text-sm border-b border-gray-100 pb-2 truncate"
-        title={vendor}
-      >
-        {vendor}
-      </h5>
-
-      {hasPros && (
-        <div>
-          <div className="text-xs font-bold text-green-700 mb-1.5 flex items-center gap-1">
-            ✅ Matching Parameters
+    <div className="bg-white border border-slate-200/80 rounded-xl overflow-hidden shadow-sm
+      hover:shadow-md transition-shadow">
+      <div className="bg-slate-50 border-b border-slate-100 px-4 py-2.5 flex items-center gap-2">
+        <TrendingUp className="w-3.5 h-3.5 text-slate-400" />
+        <h5 className="font-bold text-slate-700 text-[13px] truncate" title={vendor}>
+          {shortName}
+        </h5>
+      </div>
+      <div className="p-4 flex flex-col gap-3">
+        {hasPros && (
+          <div>
+            <div className="flex items-center gap-1.5 text-[11px] font-bold text-emerald-700 mb-1.5">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              Compliant Parameters
+            </div>
+            <ul className="space-y-1">
+              {pros.map((p, i) => (
+                <li key={i} title={p}
+                  className="text-[11px] text-slate-600 bg-emerald-50 border border-emerald-100
+                    rounded-md px-2.5 py-1 truncate">
+                  {p}
+                </li>
+              ))}
+            </ul>
           </div>
-          <ul className="space-y-1">
-            {pros.map((p, i) => (
-              <li
-                key={i}
-                title={p}
-                className="text-xs text-gray-600 bg-green-50 rounded px-2 py-1 truncate"
-              >
-                • {p}
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
+        )}
+        {hasCons && (
+          <div>
+            <div className="flex items-center gap-1.5 text-[11px] font-bold text-red-700 mb-1.5">
+              <XCircle className="w-3.5 h-3.5" />
+              Discrepancies
+            </div>
+            <ul className="space-y-1">
+              {cons.map((c, i) => (
+                <li key={i} title={c}
+                  className="text-[11px] text-slate-600 bg-red-50 border border-red-100
+                    rounded-md px-2.5 py-1 truncate">
+                  {c}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
 
-      {hasCons && (
-        <div>
-          <div className="text-xs font-bold text-red-700 mb-1.5">❌ Discrepancies</div>
-          <ul className="space-y-1">
-            {cons.map((c, i) => (
-              <li
-                key={i}
-                title={c}
-                className="text-xs text-gray-600 bg-red-50 rounded px-2 py-1 truncate"
-              >
-                • {c}
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
+// ── Mini stat pill ─────────────────────────────────────────────────────
+function MiniStat({ icon, value, label, color }) {
+  const cls = {
+    green:  'text-emerald-400',
+    red:    'text-red-400',
+    yellow: 'text-amber-400',
+    slate:  'text-slate-400',
+  };
+  return (
+    <div className="flex items-center gap-1 text-[12px]">
+      <span className={cls[color]}>{icon}</span>
+      <span className="font-bold text-white">{value}</span>
+      <span className="text-slate-400">{label}</span>
     </div>
   );
 }
@@ -105,103 +157,93 @@ export default function DeviceSection({ device, index }) {
   const [expanded, setExpanded] = useState(true);
 
   const {
-    device_name,
-    columns,
-    rows,
-    conclusion,
-    recommended_vendor,
-    compliance_scores,
-    pros,
-    cons,
+    device_name, columns, rows, conclusion,
+    recommended_vendor, compliance_scores, pros, cons,
   } = device;
 
-  // Columns that are vendor offer files (exclude Parameter, Specification, Notes)
   const offerCols = (columns || []).filter(
-    c => c !== 'Parameter' && c !== 'Notes' && c !== 'Specification'
+    c => c !== 'Parameter' && c !== 'Notes' && c !== 'Specification',
   );
 
-  // Quick stats — use _status fields when available (multi-device flow),
-  // fall back to Notes parsing for the legacy single-table flow
   const hasStatusFields = offerCols.length > 0 &&
     (rows || []).some(r => r[`${offerCols[0]}_status`]);
 
   const mismatchCount = hasStatusFields
-    ? (rows || []).filter(r =>
-        offerCols.some(v => r[`${v}_status`] === 'DOES NOT SATISFY')
-      ).length
-    : (rows || []).filter(r =>
-        (r['Notes'] || '').startsWith('❌') || (r['Notes'] || '').includes('Mismatch')
-      ).length;
+    ? (rows || []).filter(r => offerCols.some(v => r[`${v}_status`] === 'DOES NOT SATISFY')).length
+    : (rows || []).filter(r => (r.Notes || '').startsWith('❌')).length;
 
   const missingCount = hasStatusFields
     ? (rows || []).filter(r =>
-        (r['Specification'] && r['Specification'] !== '—') &&
-        offerCols.every(v =>
-          r[`${v}_status`] === 'NOT SPECIFIED' || !r[`${v}_status`]
-        )
+        (r.Specification && r.Specification !== '—') &&
+        offerCols.every(v => r[`${v}_status`] === 'NOT SPECIFIED' || !r[`${v}_status`])
       ).length
-    : (rows || []).filter(r =>
-        (r['Notes'] || '').startsWith('⚠️') || (r['Notes'] || '').includes('Missing')
-      ).length;
+    : (rows || []).filter(r => (r.Notes || '').startsWith('⚠️')).length;
 
   const compliantCount = hasStatusFields
-    ? (rows || []).filter(r =>
-        offerCols.length > 0 &&
-        offerCols.every(v => r[`${v}_status`] === 'SATISFIES')
-      ).length
+    ? (rows || []).filter(r => offerCols.length > 0 &&
+        offerCols.every(v => r[`${v}_status`] === 'SATISFIES')).length
     : (rows || []).length - mismatchCount - missingCount;
 
-  const showVendorCards = offerCols.some(
-    v => pros?.[v]?.length || cons?.[v]?.length
-  );
+  const showVendorCards = offerCols.some(v => pros?.[v]?.length || cons?.[v]?.length);
+  const shortDeviceName = device_name.replace(/\.[^/.]+$/, '');
+  const shortRecVendor  = recommended_vendor?.replace(/\.[^/.]+$/, '') || '';
 
   return (
-    <div className="bg-white rounded-2xl shadow-lg border border-gray-200 overflow-hidden">
+    <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden
+      transition-shadow hover:shadow-md">
 
-      {/* ── Device header (clickable to collapse) ── */}
+      {/* ── Header ── */}
       <div
-        className="bg-[#2F2F2F] text-white px-6 py-5 flex items-center justify-between
-          cursor-pointer select-none"
+        className="bg-gradient-to-r from-[#0D1117] to-[#161B27] px-6 py-5
+          flex items-center justify-between cursor-pointer select-none group"
         onClick={() => setExpanded(e => !e)}
       >
-        <div>
-          <div className="text-xs font-semibold text-gray-400 uppercase tracking-widest mb-1">
-            Device {index + 1}
+        <div className="min-w-0">
+          <div className="text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-1">
+            Specification {index + 1}
           </div>
-          <h2 className="text-lg font-bold">{device_name}</h2>
-          <div className="flex flex-wrap gap-4 mt-1.5 text-xs">
-            <span className="text-gray-400">{(rows || []).length} parameters</span>
-            <span className="text-green-400">✅ {compliantCount} compliant</span>
-            <span className="text-red-400">❌ {mismatchCount} mismatch</span>
-            <span className="text-yellow-400">⚠️ {missingCount} missing</span>
+          <h2 className="text-[15px] font-bold text-white truncate" title={device_name}>
+            {shortDeviceName}
+          </h2>
+          <div className="flex flex-wrap items-center gap-3 mt-2">
+            <MiniStat icon="●" value={(rows || []).length} label="params"     color="slate" />
+            <span className="text-slate-700 text-[10px]">·</span>
+            <MiniStat icon="✓" value={compliantCount}     label="compliant"  color="green"  />
+            <MiniStat icon="✗" value={mismatchCount}      label="mismatch"   color="red"    />
+            <MiniStat icon="!" value={missingCount}        label="unspecified" color="yellow" />
           </div>
         </div>
 
-        <div className="flex items-center gap-3">
-          {recommended_vendor && (
-            <div className="hidden md:flex items-center gap-1.5 text-xs bg-green-600
-              text-white px-3 py-1.5 rounded-full font-semibold max-w-[220px] truncate">
-              <Award className="w-3.5 h-3.5 flex-shrink-0" />
-              {recommended_vendor}
+        <div className="flex items-center gap-3 shrink-0 ml-4">
+          {shortRecVendor && (
+            <div className="hidden md:flex items-center gap-1.5 text-[11px]
+              bg-emerald-600/20 text-emerald-400 border border-emerald-600/30
+              px-3 py-1.5 rounded-full font-semibold max-w-[200px] truncate">
+              <Award className="w-3.5 h-3.5 shrink-0" />
+              {shortRecVendor}
             </div>
           )}
-          {expanded
-            ? <ChevronUp  className="w-5 h-5 text-gray-400 flex-shrink-0" />
-            : <ChevronDown className="w-5 h-5 text-gray-400 flex-shrink-0" />
-          }
+          <div className="w-7 h-7 rounded-full bg-white/5 group-hover:bg-white/10
+            flex items-center justify-center transition-colors">
+            {expanded
+              ? <ChevronUp   className="w-4 h-4 text-slate-400" />
+              : <ChevronDown className="w-4 h-4 text-slate-400" />}
+          </div>
         </div>
       </div>
 
-      {/* ── Expandable body ── */}
+      {/* ── Body ── */}
       {expanded && (
-        <div className="p-6 space-y-8">
+        <div className="divide-y divide-slate-100">
 
           {/* Compliance scores */}
-          <div>
-            <SectionLabel>Vendor Compliance Scores</SectionLabel>
-            <div className="flex flex-wrap gap-5 mt-3">
+          <div className="px-6 py-5">
+            <SectionLabel icon={<Award className="w-3.5 h-3.5" />}>
+              Vendor Compliance Scores
+            </SectionLabel>
+            <div className="flex flex-wrap gap-3 mt-3">
               {offerCols.map(vendor => (
-                <ComplianceBadge
+                <VendorScoreCard
                   key={vendor}
                   vendor={vendor}
                   score={compliance_scores?.[vendor] ?? 0}
@@ -211,19 +253,25 @@ export default function DeviceSection({ device, index }) {
             </div>
           </div>
 
-          {/* Parameter comparison table */}
-          <div>
-            <SectionLabel>Parameter Comparison</SectionLabel>
-            <ComparisonTable data={{ columns, rows }} offerFiles={offerCols} />
+          {/* Parameter table */}
+          <div className="px-6 py-5">
+            <SectionLabel icon={<AlertCircle className="w-3.5 h-3.5" />}>
+              Parameter Comparison
+            </SectionLabel>
+            <div className="mt-3">
+              <ComparisonTable data={{ columns, rows }} offerFiles={offerCols} />
+            </div>
           </div>
 
-          {/* Vendor pros / cons */}
+          {/* Vendor analysis cards */}
           {showVendorCards && (
-            <div>
-              <SectionLabel>Vendor Analysis</SectionLabel>
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 mt-3">
+            <div className="px-6 py-5">
+              <SectionLabel icon={<TrendingUp className="w-3.5 h-3.5" />}>
+                Vendor Analysis
+              </SectionLabel>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 mt-3">
                 {offerCols.map(vendor => (
-                  <VendorCard
+                  <VendorAnalysisCard
                     key={vendor}
                     vendor={vendor}
                     pros={pros?.[vendor]}
@@ -234,19 +282,26 @@ export default function DeviceSection({ device, index }) {
             </div>
           )}
 
-          {/* Device conclusion */}
-          <div className="bg-orange-50 border border-orange-200 rounded-xl p-5">
-            <h4 className="font-bold text-orange-800 mb-2 text-sm uppercase tracking-wide">
-              🔍 Device Conclusion
-            </h4>
-            <p className="text-gray-700 leading-relaxed text-sm">{conclusion}</p>
-            {recommended_vendor && (
-              <div className="mt-4 inline-flex items-center gap-2 bg-green-500
-                text-white px-4 py-1.5 rounded-full text-sm font-semibold shadow">
-                <Award className="w-4 h-4" />
-                Recommended Vendor: {recommended_vendor}
+          {/* Conclusion */}
+          <div className="px-6 py-5">
+            <div className="rounded-xl overflow-hidden border border-orange-200/80">
+              <div className="bg-gradient-to-r from-orange-500/10 to-amber-500/5
+                border-b border-orange-200/60 px-4 py-3 flex items-center justify-between">
+                <span className="text-[12px] font-bold text-orange-700 uppercase tracking-wide">
+                  Analysis Conclusion
+                </span>
+                {shortRecVendor && (
+                  <div className="flex items-center gap-1.5 bg-emerald-500 text-white
+                    text-[11px] font-bold px-3 py-1 rounded-full shadow-sm">
+                    <Award className="w-3 h-3" />
+                    {shortRecVendor}
+                  </div>
+                )}
               </div>
-            )}
+              <div className="px-4 py-4 bg-orange-50/30">
+                <p className="text-slate-700 text-[13px] leading-relaxed">{conclusion}</p>
+              </div>
+            </div>
           </div>
 
         </div>
@@ -255,10 +310,12 @@ export default function DeviceSection({ device, index }) {
   );
 }
 
-function SectionLabel({ children }) {
+function SectionLabel({ icon, children }) {
   return (
-    <p className="text-xs font-bold text-gray-400 uppercase tracking-widest">
+    <div className="flex items-center gap-1.5 text-[11px] font-bold
+      text-slate-400 uppercase tracking-widest">
+      {icon}
       {children}
-    </p>
+    </div>
   );
 }

@@ -99,11 +99,7 @@ def _is_missing(val: str) -> bool:
 # Extraction Prompt
 # -----------------------------------------------------------------------
 
-extract_prompt = PromptTemplate(
-    template="""<|begin_of_text|><|start_header_id|>system<|end_header_id|>
-You are a forensic technical auditor. Your job is to extract ONLY engineering and technical parameters from a device specification or vendor offer document.
-
-EXTRACT these types of parameters:
+_EXTRACT_PARAM_TYPES = """\
 - Measurement ranges (temperature, pressure, flow, level, distance, speed, voltage, current, frequency, etc.)
 - Physical properties (accuracy, resolution, repeatability, response time, linearity, hysteresis)
 - Environmental ratings (ingress protection, operating temperature, humidity, hazardous area classification)
@@ -112,37 +108,104 @@ EXTRACT these types of parameters:
 - Performance specs (measuring range, span, set point, calibration, drift)
 - Certifications and approvals (ATEX, IECEx, SIL, CE, FM, etc.)
 - Model numbers and variants (instrument model, version, configuration code)
-- Process conditions (medium, fluid type, operating pressure, operating temperature)
+- Process conditions (medium, fluid type, operating pressure, operating temperature)\
+"""
 
-SKIP these — they are NOT technical parameters:
+_EXTRACT_SKIP = """\
 - File names, document numbers, revision letters, sheet names
 - Dates, page numbers, company names, addresses, contact info
 - Section headings, table headers, column headers
 - Administrative fields like "Prepared by", "Approved by", "Customer", "Project"
-- Error messages, diagnostic text, or anything that looks like a system error
+- Error messages, diagnostic text, or anything that looks like a system error\
+"""
 
-RULES:
+_EXTRACT_RULES = """\
 1. Extract EVERY genuine technical parameter you find. Do NOT skip measurements or specs.
 2. Each parameter is a separate entry. Do NOT group multiple specs into one entry.
 3. If a value is missing or unclear, write "N/A" as the value.
-4. Output ONLY valid JSON. No prose. No markdown. No extra text.
+4. Output ONLY valid JSON. No prose. No markdown. No extra text.\
+"""
 
-REQUIRED FORMAT:
+_EXTRACT_FORMAT = """\
 {{
   "parameters": [
     {{"name": "Parameter Name", "value": "Exact Value"}},
     {{"name": "Another Parameter", "value": "Its Value"}}
   ]
-}}
+}}\
+"""
+
+# Generic extraction (used for spec documents)
+extract_prompt = PromptTemplate(
+    template="""<|begin_of_text|><|start_header_id|>system<|end_header_id|>
+You are a forensic technical auditor. Extract ONLY engineering and technical parameters.
+
+EXTRACT:
+{param_types}
+
+SKIP:
+{skip_types}
+
+RULES:
+{rules}
+
+REQUIRED FORMAT:
+{fmt}
 
 <|eot_id|><|start_header_id|>user<|end_header_id|>
-FILE: {filename}
+FILE: {{filename}}
 
 CONTENT:
-{document}
+{{document}}
 
-<|eot_id|><|start_header_id|>assistant<|end_header_id|>""",
+<|eot_id|><|start_header_id|>assistant<|end_header_id|>""".format(
+        param_types=_EXTRACT_PARAM_TYPES,
+        skip_types=_EXTRACT_SKIP,
+        rules=_EXTRACT_RULES,
+        fmt=_EXTRACT_FORMAT,
+    ),
     input_variables=["document", "filename"],
+)
+
+# Device-scoped extraction (used for vendor offers when the target device is known)
+device_extract_prompt = PromptTemplate(
+    template="""<|begin_of_text|><|start_header_id|>system<|end_header_id|>
+You are a forensic technical auditor extracting specifications for ONE specific device.
+
+TARGET DEVICE: "{{device_hint}}"
+
+This document may cover MULTIPLE products or devices. Your job:
+1. Search for a section, table, or entry that matches "{{device_hint}}" by name, tag, model number, or instrument code.
+2. If an exact match is found, extract ONLY that device's technical parameters.
+3. If no exact match exists, identify the product/device MOST SIMILAR to "{{device_hint}}" (closest name, code, or description) and extract its parameters.
+4. Do NOT mix parameters from different devices. Do NOT include parameters that clearly belong to a different device.
+5. Parameters that apply to all devices in the document (e.g. common certifications, shared electrical supply) may be included.
+
+EXTRACT:
+{param_types}
+
+SKIP:
+{skip_types}
+
+RULES:
+{rules}
+
+REQUIRED FORMAT:
+{fmt}
+
+<|eot_id|><|start_header_id|>user<|end_header_id|>
+FILE: {{filename}}
+
+CONTENT:
+{{document}}
+
+<|eot_id|><|start_header_id|>assistant<|end_header_id|>""".format(
+        param_types=_EXTRACT_PARAM_TYPES,
+        skip_types=_EXTRACT_SKIP,
+        rules=_EXTRACT_RULES,
+        fmt=_EXTRACT_FORMAT,
+    ),
+    input_variables=["document", "filename", "device_hint"],
 )
 
 
@@ -319,12 +382,23 @@ def _extract_from_chunk(
     chunk: str,
     filename: str,
     retries: int = EXTRACT_RETRIES,
+    device_hint: Optional[str] = None,
 ) -> List[Dict[str, str]]:
-    """Extract parameters from a single text chunk with retry."""
-    chain = extract_prompt | llm
+    """Extract parameters from a single text chunk with retry.
+
+    When device_hint is provided the device-scoped prompt is used so the LLM
+    focuses only on the section of the document that matches that device.
+    """
+    if device_hint:
+        chain       = device_extract_prompt | llm
+        invoke_args = {"document": chunk, "filename": filename, "device_hint": device_hint}
+    else:
+        chain       = extract_prompt | llm
+        invoke_args = {"document": chunk, "filename": filename}
+
     for attempt in range(1, retries + 1):
         try:
-            raw    = chain.invoke({"document": chunk, "filename": filename})
+            raw    = chain.invoke(invoke_args)
             parsed = parse_json_safely(raw)
             if parsed is None:
                 raise ValueError("Could not parse JSON")
@@ -342,17 +416,25 @@ def _extract_from_chunk(
     return []
 
 
-def extract_parameters(doc: dict, retries: int = EXTRACT_RETRIES) -> List[Dict[str, str]]:
+def extract_parameters(
+    doc: dict,
+    retries: int = EXTRACT_RETRIES,
+    device_hint: Optional[str] = None,
+) -> List[Dict[str, str]]:
     """
     Extract all technical parameters from a document.
 
-    Large documents are split into CHUNK_CHARS-sized pieces so that
-    the LLM never sees a truncated context window. Parameters from all
-    chunks are merged; duplicates (same name, case-insensitive) are
-    dropped, preferring the first non-missing value seen.
+    Large documents are split into CHUNK_CHARS-sized pieces so the LLM
+    never sees a truncated context window. Parameters from all chunks are
+    merged; duplicates (same name, case-insensitive) are dropped.
+
+    device_hint: when set (e.g. "RE001"), the device-scoped prompt is used
+    so the LLM extracts only the parameters for that specific device or the
+    closest match found in the document.
     """
     cleaned = sanitise_text(doc["content"])
-    print(f"\n  📝 '{doc['filename']}' — {len(cleaned)} chars total")
+    hint_tag = f" [targeting '{device_hint}']" if device_hint else ""
+    print(f"\n  📝 '{doc['filename']}'{hint_tag} — {len(cleaned)} chars total")
 
     chunks = _split_into_chunks(cleaned)
     if len(chunks) > 1:
@@ -368,7 +450,7 @@ def extract_parameters(doc: dict, retries: int = EXTRACT_RETRIES) -> List[Dict[s
             else doc["filename"]
         )
         print(f"  🔍 Extracting chunk {i}/{len(chunks)} ({len(chunk)} chars)…")
-        params = _extract_from_chunk(chunk, label, retries)
+        params = _extract_from_chunk(chunk, label, retries, device_hint=device_hint)
 
         added = 0
         for p in params:
@@ -1304,17 +1386,10 @@ def analyze_multi_device(specs: List[dict], offers: List[dict]) -> dict:
     """
     offer_files = [d["filename"] for d in offers]
 
-    # ── Stage 1: Extract from all vendor offers (done once) ───────────────
-    print("\n" + "=" * 60)
-    print("STAGE 1: Extracting parameters from vendor offers")
-    print("=" * 60)
-
-    offer_extracted: Dict[str, List[Dict[str, str]]] = {}
-    for doc in offers:
-        print(f"\n📄 Processing offer: {doc['filename']}")
-        offer_extracted[doc["filename"]] = extract_parameters(doc)
-
-    # ── Stage 2: Process each device spec ────────────────────────────────
+    # ── Process each device spec ──────────────────────────────────────────
+    # Vendor offers are extracted PER SPEC so the LLM focuses only on the
+    # section of each offer that corresponds to the current device, rather
+    # than mixing parameters from all devices in a multi-device offer PDF.
     devices: List[dict] = []
 
     for spec_idx, spec_doc in enumerate(specs):
@@ -1322,16 +1397,25 @@ def analyze_multi_device(specs: List[dict], offers: List[dict]) -> dict:
         print(f"DEVICE {spec_idx + 1}/{len(specs)}: {spec_doc['filename']}")
         print("=" * 60)
 
-        # Extract spec parameters
+        # Derive a human-readable device name from the spec filename
+        # (strip extension, e.g. "RE001.pdf" → "RE001")
+        device_hint = os.path.splitext(spec_doc["filename"])[0]
+        print(f"  🎯 Device hint: '{device_hint}'")
+
+        # Extract spec parameters (no device hint — it IS the spec)
         print(f"\n📄 Extracting spec: {spec_doc['filename']}")
         spec_extracted = extract_parameters(spec_doc)
 
-        # Merge into one lookup
+        # Extract vendor offers scoped to this device
+        print(f"\n📄 Extracting vendor offers for '{device_hint}'...")
         extracted_data: Dict[str, List[Dict[str, str]]] = {
             spec_doc["filename"]: spec_extracted
         }
-        for doc in offers:
-            extracted_data[doc["filename"]] = offer_extracted[doc["filename"]]
+        for offer_doc in offers:
+            print(f"\n  📄 Offer: {offer_doc['filename']}")
+            extracted_data[offer_doc["filename"]] = extract_parameters(
+                offer_doc, device_hint=device_hint
+            )
 
         # Normalize names (per-device scope keeps mappings clean)
         all_docs_for_device = [spec_doc] + offers
@@ -1410,3 +1494,96 @@ def analyze_multi_device(specs: List[dict], offers: List[dict]) -> dict:
         "overall_conclusion": overall,
         "offer_files":        offer_files,
     }
+
+
+# =======================================================================
+# CHAT / Q&A ENGINE
+# =======================================================================
+
+# Separate LLM instance — plain text output (no JSON format)
+_chat_llm = OllamaLLM(
+    model=MODEL,
+    temperature=0.15,
+    num_ctx=NUM_CTX,
+    num_predict=1024,
+    num_thread=NUM_THREAD,
+)
+
+_chat_prompt = PromptTemplate(
+    template="""<|begin_of_text|><|start_header_id|>system<|end_header_id|>
+You are a senior technical procurement analyst. You have access to a detailed vendor compliance analysis report shown below. Answer the user's question using ONLY the data in this report. Be specific — cite parameter names, values, and compliance statuses. Keep your answer concise (3–6 sentences). If the question cannot be answered from the data, say so clearly.
+
+ANALYSIS REPORT:
+{context}
+<|eot_id|><|start_header_id|>user<|end_header_id|>
+{question}
+<|eot_id|><|start_header_id|>assistant<|end_header_id|>""",
+    input_variables=["context", "question"],
+)
+
+
+def _build_chat_context(analysis: dict) -> str:
+    """
+    Condense the full analysis result into a compact text block
+    the LLM can reason over within the context window.
+    """
+    lines: List[str] = []
+
+    offer_files = analysis.get("offer_files", [])
+    overall     = analysis.get("overall_conclusion", "")
+
+    lines.append(f"OVERALL CONCLUSION: {overall}")
+    lines.append(f"VENDORS EVALUATED: {', '.join(offer_files)}")
+    lines.append("")
+
+    for device in analysis.get("devices", []):
+        lines.append(f"=== DEVICE: {device['device_name']} ===")
+
+        scores = device.get("compliance_scores", {})
+        for vendor, score in scores.items():
+            lines.append(f"  Compliance — {vendor}: {score}%")
+
+        rec = device.get("recommended_vendor", "")
+        if rec:
+            lines.append(f"  RECOMMENDED VENDOR: {rec}")
+
+        lines.append(f"  CONCLUSION: {device.get('conclusion', '')}")
+        lines.append("")
+
+        columns   = device.get("columns", [])
+        rows      = device.get("rows", [])[:60]   # cap to keep within context
+        offer_cols = [c for c in columns if c not in ("Parameter", "Specification", "Notes")]
+
+        lines.append("  PARAMETER TABLE:")
+        for row in rows:
+            param = row.get("Parameter", "")
+            spec  = row.get("Specification", "—")
+            vendor_parts = []
+            for v in offer_cols:
+                val    = row.get(v, "—")
+                status = row.get(f"{v}_status", "")
+                fit    = row.get(f"{v}_range_fit")
+                tag    = f"[{status}]" + (f"[{fit}% range]" if fit is not None else "")
+                vendor_parts.append(f"{v}={val}{tag}")
+            lines.append(f"    {param}: spec={spec} | {' | '.join(vendor_parts)}")
+
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+def answer_question(question: str, analysis: dict) -> str:
+    """
+    Answer a natural-language question about the analysis using the LLM.
+    Returns a plain-text answer string.
+    """
+    context = _build_chat_context(analysis)
+    print(f"\n💬 Chat question: {question!r}  (context {len(context)} chars)")
+
+    try:
+        chain  = _chat_prompt | _chat_llm
+        answer = chain.invoke({"context": context, "question": question})
+        return str(answer).strip()
+    except Exception as e:
+        print(f"⚠️  Chat LLM failed: {e}")
+        return "I was unable to generate an answer. Please try again."

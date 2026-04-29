@@ -1,23 +1,26 @@
 import React from 'react';
 
-// ── Compliance status badge ────────────────────────────────────────────
-
+// ── Status config ──────────────────────────────────────────────────────
 const STATUS_CONFIG = {
   'SATISFIES': {
-    label: '✓ Satisfies',
-    classes: 'bg-green-100 text-green-800 border border-green-300',
+    label:   'Satisfies',
+    classes: 'bg-emerald-50 text-emerald-700 border border-emerald-200',
+    dot:     'bg-emerald-500',
   },
   'DOES NOT SATISFY': {
-    label: '✗ Does Not Satisfy',
-    classes: 'bg-red-100 text-red-800 border border-red-400 font-bold',
+    label:   'Does Not Satisfy',
+    classes: 'bg-red-50 text-red-700 border border-red-200 font-semibold',
+    dot:     'bg-red-500',
   },
   'NOT SPECIFIED': {
-    label: '— Not Specified',
-    classes: 'bg-gray-100 text-gray-500 border border-gray-300',
+    label:   'Not Specified',
+    classes: 'bg-slate-100 text-slate-500 border border-slate-200',
+    dot:     'bg-slate-400',
   },
   'INFORMATIONAL': {
-    label: 'ℹ Info Only',
-    classes: 'bg-blue-50 text-blue-700 border border-blue-300',
+    label:   'Info Only',
+    classes: 'bg-blue-50 text-blue-700 border border-blue-200',
+    dot:     'bg-blue-500',
   },
 };
 
@@ -25,67 +28,52 @@ function StatusBadge({ status }) {
   if (!status) return null;
   const cfg = STATUS_CONFIG[status] || STATUS_CONFIG['NOT SPECIFIED'];
   return (
-    <span
-      className={`inline-block mt-1 px-2 py-0.5 rounded text-[10px]
-        font-semibold tracking-wide leading-tight whitespace-nowrap ${cfg.classes}`}
-    >
+    <span className={`inline-flex items-center gap-1 mt-1 px-2 py-0.5 rounded-full
+      text-[10px] font-semibold leading-tight whitespace-nowrap ${cfg.classes}`}>
+      <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${cfg.dot}`} />
       {cfg.label}
     </span>
   );
 }
 
-// ── Row background based on overall compliance ─────────────────────────
-
+// ── Row background by worst status ────────────────────────────────────
 function getRowBg(row, offerFiles) {
   if (!offerFiles?.length) return '';
   const statuses = offerFiles.map(v => row[`${v}_status`] || '');
-  if (statuses.every(s => s === 'SATISFIES'))        return 'bg-green-50/40';
-  if (statuses.some(s  => s === 'DOES NOT SATISFY')) return 'bg-red-50/30';
-  if (statuses.every(s => s === 'NOT SPECIFIED'))    return 'bg-gray-50';
+  if (statuses.every(s => s === 'SATISFIES'))        return 'bg-emerald-50/30';
+  if (statuses.some(s  => s === 'DOES NOT SATISFY')) return 'bg-red-50/25';
   return '';
 }
 
-// ── Notes cell text colour ─────────────────────────────────────────────
-
+// ── Notes text colour ──────────────────────────────────────────────────
 function getNoteClass(text) {
-  if (!text) return 'text-gray-400';
+  if (!text) return 'text-slate-400';
   const t = String(text);
-  if (t.startsWith('✅') || t.includes('All vendors satisfy'))
-    return 'text-green-700';
-  if (t.startsWith('❌') || t.includes('Does not satisfy') || t.includes('DOES NOT SATISFY'))
-    return 'text-red-700 font-semibold';
-  if (t.startsWith('⚠️') || t.includes('Not provided') || t.includes('NOT SPECIFIED'))
-    return 'text-orange-700';
-  if (t.startsWith('ℹ️') || t.includes('No spec requirement') || t.includes('INFORMATIONAL'))
-    return 'text-blue-700';
-  return 'text-gray-600';
+  if (t.startsWith('✅') || t.includes('All vendors satisfy'))                              return 'text-emerald-700';
+  if (t.startsWith('❌') || t.includes('Does not satisfy'))                                return 'text-red-700 font-semibold';
+  if (t.startsWith('⚠️') || t.includes('Not provided') || t.includes('NOT SPECIFIED'))    return 'text-amber-700';
+  if (t.startsWith('ℹ️') || t.includes('No spec requirement'))                            return 'text-blue-700';
+  return 'text-slate-500';
 }
 
 // ── Range fit progress bar ─────────────────────────────────────────────
-
 function RangeFitBar({ pct }) {
-  const color =
-    pct >= 100 ? 'bg-green-500' :
-    pct >= 60  ? 'bg-yellow-500' :
-                 'bg-red-500';
+  const color = pct >= 100 ? 'bg-emerald-500' : pct >= 60 ? 'bg-amber-400' : 'bg-red-500';
   return (
-    <div className="mt-1 w-full min-w-[80px]">
-      <div className="flex items-center justify-between mb-0.5">
-        <span className="text-[9px] text-gray-500 font-medium">Range fit</span>
-        <span className="text-[9px] font-bold text-gray-700">{pct}%</span>
+    <div className="mt-1.5 w-full min-w-[80px]">
+      <div className="flex justify-between mb-0.5">
+        <span className="text-[9px] text-slate-400 font-medium">Range fit</span>
+        <span className="text-[9px] font-bold text-slate-600">{pct}%</span>
       </div>
-      <div className="w-full bg-gray-200 rounded-full h-1">
-        <div
-          className={`h-1 rounded-full transition-all ${color}`}
-          style={{ width: `${Math.min(pct, 100)}%` }}
-        />
+      <div className="w-full bg-slate-200 rounded-full h-1">
+        <div className={`h-1 rounded-full transition-all ${color}`}
+          style={{ width: `${Math.min(pct, 100)}%` }} />
       </div>
     </div>
   );
 }
 
-// ── Empty-row detection ────────────────────────────────────────────────
-
+// ── Empty-row filter ───────────────────────────────────────────────────
 const _MISSING = new Set(['—', '-', 'n/a', 'na', 'none', 'null', 'not specified', 'tbd', '']);
 
 function isEmptyRow(row, offerFiles) {
@@ -95,46 +83,52 @@ function isEmptyRow(row, offerFiles) {
 }
 
 // ── Main component ─────────────────────────────────────────────────────
-
 export default function ComparisonTable({ data, offerFiles = [] }) {
   const cols    = data?.columns || [];
   const rawRows = data?.rows    || [];
-
-  // Safety-net: drop rows the backend already filtered but may have slipped through
-  const rows = rawRows.filter(row => !isEmptyRow(row, offerFiles));
+  const rows    = rawRows.filter(row => !isEmptyRow(row, offerFiles));
 
   if (cols.length === 0) return null;
 
   const offerSet = new Set(offerFiles);
 
   return (
-    <div className="my-6 rounded-xl border border-gray-300 shadow-2xl overflow-hidden">
+    <div className="rounded-xl border border-slate-200 shadow-sm overflow-hidden">
       <div className="overflow-x-auto">
         <table className="w-full text-left text-sm border-collapse">
 
           {/* ── Header ── */}
-          <thead className="bg-[#2F2F2F] text-white">
-            <tr>
+          <thead>
+            <tr className="bg-[#0D1117]">
               {cols.map((col, i) => (
                 <th
                   key={i}
                   className={[
-                    'p-4 font-bold uppercase tracking-widest text-xs border-r border-gray-600',
+                    'px-4 py-3 text-[11px] font-bold uppercase tracking-widest border-r border-white/5',
                     i === 0
-                      ? 'sticky left-0 bg-[#2F2F2F] z-30 min-w-[180px]'
-                      : '',
+                      ? 'sticky left-0 z-30 bg-[#0D1117] min-w-[170px] text-slate-300'
+                      : 'text-slate-400',
                     col === 'Specification'
-                      ? 'bg-blue-900 min-w-[150px]'
+                      ? 'bg-[#0D1B2E] text-blue-300 min-w-[140px]'
                       : '',
                     offerSet.has(col)
-                      ? 'min-w-[165px]'
+                      ? 'min-w-[160px] text-slate-300'
                       : '',
                     col === 'Notes'
-                      ? 'min-w-[220px]'
+                      ? 'min-w-[210px]'
                       : '',
                   ].filter(Boolean).join(' ')}
                 >
-                  {col}
+                  {col === 'Specification' ? (
+                    <span className="flex items-center gap-1.5">
+                      <span className="w-1.5 h-1.5 rounded-full bg-blue-400" />
+                      {col}
+                    </span>
+                  ) : offerSet.has(col) ? (
+                    <span className="block truncate max-w-[150px]" title={col}>
+                      {col.replace(/\.[^/.]+$/, '')}
+                    </span>
+                  ) : col}
                 </th>
               ))}
             </tr>
@@ -147,46 +141,45 @@ export default function ComparisonTable({ data, offerFiles = [] }) {
               return (
                 <tr
                   key={i}
-                  className={`border-b border-gray-200 transition-colors hover:brightness-95 ${rowBg}`}
+                  className={`border-b border-slate-100 transition-colors
+                    hover:bg-slate-50/80 ${rowBg}`}
                 >
                   {cols.map((col, j) => {
-                    const isParam   = j === 0;
-                    const isSpec    = col === 'Specification';
-                    const isVendor  = offerSet.has(col);
-                    const isNotes   = col === 'Notes';
-                    const cellVal   = row[col] ?? '—';
-                    const status    = isVendor ? row[`${col}_status`]  : undefined;
-                    const rangeFit  = isVendor ? row[`${col}_range_fit`] : undefined;
+                    const isParam  = j === 0;
+                    const isSpec   = col === 'Specification';
+                    const isVendor = offerSet.has(col);
+                    const isNotes  = col === 'Notes';
+                    const cellVal  = row[col] ?? '—';
+                    const status   = isVendor ? row[`${col}_status`]    : undefined;
+                    const rangeFit = isVendor ? row[`${col}_range_fit`] : undefined;
 
                     return (
                       <td
                         key={j}
                         className={[
-                          'p-3 border-r border-gray-100 align-top',
+                          'px-4 py-3 border-r border-slate-100 align-top',
                           isParam
-                            ? 'font-semibold sticky left-0 bg-white z-20 shadow-md text-gray-800'
+                            ? 'sticky left-0 z-20 bg-white shadow-[2px_0_4px_-2px_rgba(0,0,0,0.06)] font-semibold text-slate-800 text-[12px]'
                             : '',
                           isSpec
-                            ? 'bg-blue-50/60 font-medium text-blue-900 text-sm'
+                            ? 'bg-blue-50/50 text-blue-900 text-[12px] font-medium'
                             : '',
                           isNotes
-                            ? `text-xs leading-relaxed ${getNoteClass(cellVal)}`
+                            ? `text-[11px] leading-relaxed ${getNoteClass(cellVal)}`
                             : '',
                           !isParam && !isSpec && !isVendor && !isNotes
-                            ? 'text-gray-700 text-sm'
+                            ? 'text-slate-600 text-[12px]'
                             : '',
                         ].filter(Boolean).join(' ')}
                       >
                         {isVendor ? (
-                          <div className="flex flex-col items-start gap-0.5">
-                            <span className="text-sm text-gray-800 leading-snug">
-                              {cellVal}
-                            </span>
+                          <div className="flex flex-col gap-0.5">
+                            <span className="text-[12px] text-slate-700 leading-snug">{cellVal}</span>
                             <StatusBadge status={status} />
                             {rangeFit !== undefined && <RangeFitBar pct={rangeFit} />}
                           </div>
                         ) : (
-                          <span className="text-sm leading-snug">{cellVal}</span>
+                          <span className="text-[12px] leading-snug">{cellVal}</span>
                         )}
                       </td>
                     );
@@ -200,10 +193,16 @@ export default function ComparisonTable({ data, offerFiles = [] }) {
 
       {/* ── Legend ── */}
       {offerFiles.length > 0 && (
-        <div className="flex flex-wrap gap-3 px-4 py-3 bg-gray-50 border-t border-gray-200 text-xs text-gray-500">
-          <span className="font-semibold text-gray-400 uppercase tracking-wide mr-1">Legend:</span>
+        <div className="flex flex-wrap items-center gap-2.5 px-4 py-3
+          bg-slate-50 border-t border-slate-200">
+          <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mr-1">
+            Legend
+          </span>
           {Object.entries(STATUS_CONFIG).map(([key, cfg]) => (
-            <span key={key} className={`px-2 py-0.5 rounded border ${cfg.classes}`}>
+            <span key={key}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full
+                text-[10px] font-semibold ${cfg.classes}`}>
+              <span className={`w-1.5 h-1.5 rounded-full ${cfg.dot}`} />
               {cfg.label}
             </span>
           ))}

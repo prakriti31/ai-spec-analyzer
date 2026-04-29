@@ -6,7 +6,7 @@ import base64
 import os
 
 from core.document_parser import parse_document
-from core.llm_engine import analyze_specifications, analyze_multi_device
+from core.llm_engine import analyze_specifications, analyze_multi_device, answer_question
 
 os.makedirs("uploads", exist_ok=True)
 
@@ -29,6 +29,11 @@ class FileData(BaseModel):
 class AnalyzeRequest(BaseModel):
     specs: List[FileData]
     offers: List[FileData]
+
+
+class ChatRequest(BaseModel):
+    question: str
+    context: dict   # the full analysis result returned by /api/analyze-multi
 
 
 def decode_and_parse(file_list: List[FileData]) -> List[dict]:
@@ -136,6 +141,17 @@ async def analyze_multi_documents(request: AnalyzeRequest):
 
     result = analyze_multi_device(parsed_specs, parsed_offers)
     return {"status": "success", "data": result}
+
+
+@app.post("/api/chat")
+async def chat(request: ChatRequest):
+    if not request.question.strip():
+        raise HTTPException(status_code=400, detail="Question cannot be empty.")
+    if not request.context:
+        raise HTTPException(status_code=400, detail="No analysis context provided.")
+
+    answer = answer_question(request.question.strip(), request.context)
+    return {"answer": answer}
 
 
 @app.get("/health")

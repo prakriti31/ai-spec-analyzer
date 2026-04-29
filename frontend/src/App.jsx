@@ -5,6 +5,7 @@ import { FileSearch, Layers, BarChart2, Download, AlertTriangle, CheckCircle, Ch
 import Navbar from './components/Navbar';
 import FileUploader from './components/FileUploader';
 import DeviceSection from './components/DeviceSection';
+import Chatbox from './components/Chatbox';
 
 const MAX_FILES = 10;
 
@@ -651,10 +652,10 @@ export default function App() {
         {/* ── Upload panels ── */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-5 mb-6">
           <FileUploader
-            title="Specification Document"
-            subtitle="Upload the device/product specification file"
+            title="Specification Documents"
+            subtitle="Upload 1–5 specification files (one per device)"
             accent="blue"
-            maxFiles={1}
+            maxFiles={5}
             files={specsFiles}
             setFiles={setSpecsFiles}
           />
@@ -775,6 +776,9 @@ export default function App() {
                 </p>
               </div>
             </div>
+
+            {/* AI Q&A */}
+            <Chatbox analysisResult={result} />
 
           </div>
         )}
