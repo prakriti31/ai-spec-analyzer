@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import { FileSearch, Layers, BarChart2, Download, AlertTriangle, CheckCircle, ChevronRight, Sparkles } from 'lucide-react';
+import { FileSearch, Layers, BarChart2, Download, AlertTriangle, CheckCircle, ChevronRight, Sparkles, RefreshCw } from 'lucide-react';
 import Navbar from './components/Navbar';
 import FileUploader from './components/FileUploader';
 import DeviceSection from './components/DeviceSection';
+import VendorRadarChart from './components/VendorRadarChart';
 import Chatbox from './components/Chatbox';
 
 const MAX_FILES = 10;
@@ -20,42 +21,26 @@ const fileToBase64 = (file) =>
   });
 
 export default function App() {
-  const [specsFiles,  setSpecsFiles]  = useState([]);
-  const [offersFiles, setOffersFiles] = useState([]);
-  const [isAnalyzing, setIsAnalyzing] = useState(false);
-  const [result,      setResult]      = useState(null);   // analysisResult.data
-  const [error,       setError]       = useState(null);
-  const [stage,       setStage]       = useState('');
+  const [specsFiles,   setSpecsFiles]   = useState([]);
+  const [offersFiles,  setOffersFiles]  = useState([]);
+  const [isAnalyzing,  setIsAnalyzing]  = useState(false);
+  const [result,       setResult]       = useState(null);   // analysisResult.data
+  const [error,        setError]        = useState(null);
+  const [stage,        setStage]        = useState('');
+  const [lastPayload,  setLastPayload]  = useState(null);   // stored encoded files for re-run
 
-  // ── Analyze handler ──────────────────────────────────────────────────
-  const handleAnalyze = async () => {
-    if (specsFiles.length === 0) {
-      setError('Please upload at least one device specification file.');
-      return;
-    }
-    if (offersFiles.length === 0) {
-      setError('Please upload at least one vendor offer file.');
-      return;
-    }
-
+  // ── Core fetch helper shared by both analyze and re-analyze ──────────
+  const runAnalysis = async (payload, deviceCount, offerCount) => {
     setIsAnalyzing(true);
     setResult(null);
     setError(null);
-    setStage('Encoding files…');
+    setStage(`Analyzing ${deviceCount} device(s) against ${offerCount} vendor offer(s)…`);
 
     try {
-      const specsData  = await Promise.all(specsFiles.map(fileToBase64));
-      const offersData = await Promise.all(offersFiles.map(fileToBase64));
-
-      setStage(
-        `Analyzing ${specsFiles.length} device(s) against ` +
-        `${offersFiles.length} vendor offer(s)…`
-      );
-
       const response = await fetch('http://localhost:8000/api/analyze-multi', {
         method:  'POST',
         headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify({ specs: specsData, offers: offersData }),
+        body:    JSON.stringify(payload),
       });
 
       if (!response.ok) {
@@ -84,6 +69,36 @@ export default function App() {
     }
   };
 
+  // ── Analyze handler ──────────────────────────────────────────────────
+  const handleAnalyze = async () => {
+    if (specsFiles.length === 0) {
+      setError('Please upload at least one device specification file.');
+      return;
+    }
+    if (offersFiles.length === 0) {
+      setError('Please upload at least one vendor offer file.');
+      return;
+    }
+
+    setStage('Encoding files…');
+    const specsData  = await Promise.all(specsFiles.map(fileToBase64));
+    const offersData = await Promise.all(offersFiles.map(fileToBase64));
+    const payload    = { specs: specsData, offers: offersData };
+    setLastPayload(payload);
+
+    await runAnalysis(payload, specsFiles.length, offersFiles.length);
+  };
+
+  // ── Re-analyse handler (reuse stored encoded files) ──────────────────
+  const handleReanalyze = async () => {
+    if (!lastPayload) return;
+    await runAnalysis(
+      lastPayload,
+      lastPayload.specs.length,
+      lastPayload.offers.length,
+    );
+  };
+
   // ── PDF export ───────────────────────────────────────────────────────
   const handleDownloadPDF = () => {
     if (!result) return;
@@ -97,319 +112,367 @@ export default function App() {
     const doc   = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a3' });
     const pageW = doc.internal.pageSize.getWidth();
     const pageH = doc.internal.pageSize.getHeight();
+    const ML = 16, MR = 16;
+    const contentW = pageW - ML - MR;
 
     // ── Palette ─────────────────────────────────────────────────────────
-    const P = {
-      dark:    [22,  27,  47],
-      navy:    [30,  40,  70],
-      orange:  [255, 107,  0],
-      blue:    [41,  128, 185],
-      green:   [39,  174,  96],
-      red:     [192,  57,  43],
-      yellow:  [230, 160,  20],
-      white:   [255, 255, 255],
-      offWhite:[248, 249, 252],
-      gray:    [120, 130, 150],
-      border:  [210, 218, 230],
+    const C = {
+      ink:    [15,  23,  42],   // slate-900
+      dark:   [30,  41,  59],   // slate-800
+      mid:    [71,  85, 105],   // slate-600
+      muted:  [148, 163, 184],  // slate-400
+      light:  [226, 232, 240],  // slate-200
+      bg:     [248, 250, 252],  // slate-50
+      white:  [255, 255, 255],
+      orange: [234,  88,  12],  // orange-600
+      orangeL:[255, 237, 213],  // orange-100
+      blue:   [37, 99, 235],    // blue-600
+      blueL:  [219, 234, 254],  // blue-100
+      green:  [22, 163,  74],   // green-600
+      greenL: [220, 252, 231],  // green-100
+      red:    [220,  38,  38],  // red-600
+      redL:   [254, 226, 226],  // red-100
+      amber:  [180, 112,   0],
+      amberL: [254, 243, 199],
     };
 
-    // ── Utilities ────────────────────────────────────────────────────────
-    const stripEmoji = t =>
-      String(t).replace(/✅\s?/g,'').replace(/❌\s?/g,'')
-               .replace(/⚠️\s?/g,'').replace(/ℹ️\s?/g,'');
+    const scoreColor  = p => p >= 80 ? C.green  : p >= 55 ? C.amber  : C.red;
+    const scoreBg     = p => p >= 80 ? C.greenL : p >= 55 ? C.amberL : C.redL;
 
-    const shortName = (fname, max = 30) =>
-      (fname || '').replace(/\.[^/.]+$/, '').slice(0, max);
+    const strip   = t => String(t)
+      .replace(/✅\s?/g,'').replace(/❌\s?/g,'')
+      .replace(/⚠️\s?/g,'').replace(/ℹ️\s?/g,'').trim();
 
-    const scoreColor = pct =>
-      pct >= 80 ? P.green : pct >= 55 ? P.yellow : P.red;
+    const short   = (f, max = 36) => (f || '').replace(/\.[^/.]+$/, '').slice(0, max);
 
-    const avgVendorScore = vendor => {
-      let sum = 0, n = 0;
+    const avgScore = vendor => {
+      let s = 0, n = 0;
       devices.forEach(d => {
-        const s = d.compliance_scores?.[vendor];
-        if (s !== undefined) { sum += s; n++; }
+        const v = d.compliance_scores?.[vendor];
+        if (v !== undefined) { s += v; n++; }
       });
-      return n > 0 ? Math.round(sum / n) : 0;
+      return n ? Math.round(s / n) : 0;
     };
 
-    // ── Draw a filled progress bar ───────────────────────────────────────
-    const drawBar = (x, y, w, h, pct, color) => {
-      doc.setFillColor(...P.border);
+    // ── Draw a thin progress bar ─────────────────────────────────────────
+    const bar = (x, y, w, h, pct, color) => {
+      doc.setFillColor(...C.light);
       doc.roundedRect(x, y, w, h, h / 2, h / 2, 'F');
       if (pct > 0) {
         doc.setFillColor(...color);
-        doc.roundedRect(x, y, Math.max(w * pct / 100, 3), h, h / 2, h / 2, 'F');
+        doc.roundedRect(x, y, Math.max(w * pct / 100, 2), h, h / 2, h / 2, 'F');
       }
     };
 
-    // ── Running page header (called once per page after addPage) ─────────
-    const drawPageHeader = (title, subtitle) => {
-      doc.setFillColor(...P.dark);
-      doc.rect(0, 0, pageW, 22, 'F');
-      doc.setFillColor(...P.orange);
-      doc.rect(0, 22, pageW, 2, 'F');
-
+    // ── Section heading ──────────────────────────────────────────────────
+    const sectionHead = (text, y) => {
       doc.setFont('helvetica', 'bold');
-      doc.setFontSize(11);
-      doc.setTextColor(...P.white);
-      doc.text(title, 14, 10);
+      doc.setFontSize(8);
+      doc.setTextColor(...C.mid);
+      doc.text(text.toUpperCase(), ML, y);
+      doc.setDrawColor(...C.light);
+      doc.setLineWidth(0.3);
+      doc.line(ML + doc.getTextWidth(text.toUpperCase()) + 3, y - 1.5, ML + contentW, y - 1.5);
+      return y + 5;
+    };
 
-      if (subtitle) {
+    // ── Running header ───────────────────────────────────────────────────
+    const header = (title, sub = '') => {
+      // thin orange top rule
+      doc.setFillColor(...C.orange);
+      doc.rect(0, 0, pageW, 1.2, 'F');
+      // dark band
+      doc.setFillColor(...C.ink);
+      doc.rect(0, 1.2, pageW, 17, 'F');
+      // title
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(10);
+      doc.setTextColor(...C.white);
+      doc.text(title, ML, 12);
+      // subtitle
+      if (sub) {
         doc.setFont('helvetica', 'normal');
-        doc.setFontSize(7.5);
-        doc.setTextColor(170, 185, 215);
-        doc.text(subtitle, 14, 17);
+        doc.setFontSize(7);
+        doc.setTextColor(...C.muted);
+        doc.text(sub, ML, 17);
       }
+      // right: date
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(7);
-      doc.setTextColor(...P.gray);
-      doc.text(dateShort, pageW - 14, 14, { align: 'right' });
+      doc.setTextColor(...C.muted);
+      doc.text(dateShort, ML + contentW, 12, { align: 'right' });
     };
 
-    // ── Footer (injected after all pages are known) ──────────────────────
-    const drawPageFooter = (pageNum, total) => {
-      doc.setFillColor(...P.dark);
-      doc.rect(0, pageH - 9, pageW, 9, 'F');
+    // ── Footer ───────────────────────────────────────────────────────────
+    const footer = (n, total) => {
+      doc.setDrawColor(...C.light);
+      doc.setLineWidth(0.3);
+      doc.line(ML, pageH - 8, ML + contentW, pageH - 8);
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(6.5);
-      doc.setTextColor(...P.gray);
-      doc.text(
-        `AI Spec Analyzer  •  Vendors: ${offer_files.length}  •  Page ${pageNum} of ${total}`,
-        pageW / 2, pageH - 3.5, { align: 'center' },
-      );
+      doc.setTextColor(...C.muted);
+      doc.text('AI Spec Analyzer — Vendor Compliance Audit Report', ML, pageH - 4);
+      doc.text(`Page ${n} of ${total}`, ML + contentW, pageH - 4, { align: 'right' });
     };
 
     // ════════════════════════════════════════════════════════════════════
     // PAGE 1 — COVER
     // ════════════════════════════════════════════════════════════════════
-    doc.setFillColor(...P.dark);
+    // Background
+    doc.setFillColor(...C.bg);
     doc.rect(0, 0, pageW, pageH, 'F');
 
-    // top & bottom accent bars
-    doc.setFillColor(...P.orange);
-    doc.rect(0, 0, pageW, 4, 'F');
-    doc.rect(0, pageH - 4, pageW, 4, 'F');
+    // Left accent panel
+    doc.setFillColor(...C.ink);
+    doc.rect(0, 0, 52, pageH, 'F');
+    doc.setFillColor(...C.orange);
+    doc.rect(0, 0, 5, pageH, 'F');
 
-    // central card
-    const cX = pageW * 0.12, cY = 20;
-    const cW = pageW * 0.76, cH = pageH - 40;
-    doc.setFillColor(30, 36, 60);
-    doc.roundedRect(cX, cY, cW, cH, 5, 5, 'F');
-
-    // orange left accent stripe on card
-    doc.setFillColor(...P.orange);
-    doc.rect(cX, cY, 5, cH, 'F');
-
-    // title
-    doc.setTextColor(...P.white);
+    // Rotated label on left panel
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(26);
-    doc.text('VENDOR COMPLIANCE', cX + cW / 2, cY + 34, { align: 'center' });
-    doc.text('AUDIT REPORT',      cX + cW / 2, cY + 48, { align: 'center' });
-
-    // orange divider line
-    doc.setDrawColor(...P.orange);
-    doc.setLineWidth(0.7);
-    doc.line(cX + cW * 0.22, cY + 58, cX + cW * 0.78, cY + 58);
-
-    // subtitle
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(10);
-    doc.setTextColor(160, 175, 210);
-    doc.text('AI-Powered Technical Specification Analysis', cX + cW / 2, cY + 68, { align: 'center' });
-
-    // stat chips row
-    const totalParams  = devices.reduce((s, d) => s + (d.rows?.length ?? 0), 0);
-    const totalMM = devices.reduce(
-      (s, d) => s + (d.rows?.filter(r => (r.Notes || '').includes('Does not satisfy') || (r.Notes || '').includes('DOES NOT SATISFY')).length ?? 0), 0
-    );
-    const chipData = [
-      { label: 'Vendors',    value: offer_files.length, bg: [40, 55, 95],  fg: [120, 175, 255] },
-      { label: 'Parameters', value: totalParams,         bg: [20, 58, 38],  fg: [80,  210, 130] },
-      { label: 'Mismatches', value: totalMM,             bg: [60, 25, 25],  fg: [255, 100, 100] },
-    ];
-    const chipW = cW * 0.20, chipH = 36;
-    const chipTotalW = chipW * chipData.length + 14 * (chipData.length - 1);
-    const chipStartX = cX + (cW - chipTotalW) / 2;
-    const chipY = cY + 82;
-
-    chipData.forEach((chip, ci) => {
-      const cx = chipStartX + ci * (chipW + 14);
-      doc.setFillColor(...chip.bg);
-      doc.roundedRect(cx, chipY, chipW, chipH, 3, 3, 'F');
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(18);
-      doc.setTextColor(...chip.fg);
-      doc.text(String(chip.value), cx + chipW / 2, chipY + chipH * 0.52, { align: 'center', baseline: 'middle' });
-      doc.setFont('helvetica', 'normal');
-      doc.setFontSize(6.5);
-      doc.setTextColor(...P.gray);
-      doc.text(chip.label.toUpperCase(), cx + chipW / 2, chipY + chipH - 4, { align: 'center' });
+    doc.setFontSize(7.5);
+    doc.setTextColor(...C.muted);
+    doc.text('CONFIDENTIAL  —  TECHNICAL AUDIT', 26, pageH - 16, {
+      angle: 90, align: 'center',
     });
 
-    // vendor list
-    const vListY = chipY + chipH + 14;
+    // Main content area
+    const cx = 62;
+
+    // Report type tag
+    doc.setFillColor(...C.orangeL);
+    doc.roundedRect(cx, 28, 56, 7, 2, 2, 'F');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7);
+    doc.setTextColor(...C.orange);
+    doc.text('VENDOR COMPLIANCE AUDIT', cx + 28, 33, { align: 'center' });
+
+    // Title
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(28);
+    doc.setTextColor(...C.ink);
+    doc.text('Technical Specification', cx, 52);
+    doc.text('Compliance Report', cx, 67);
+
+    // Divider
+    doc.setFillColor(...C.orange);
+    doc.rect(cx, 73, 40, 1.5, 'F');
+
+    // Subtitle
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(10);
+    doc.setTextColor(...C.mid);
+    doc.text('AI-powered parameter-level analysis of vendor offers', cx, 82);
+    doc.text('against technical specification requirements.', cx, 90);
+
+    // Stats row
+    const totalParams = devices.reduce((s, d) => s + (d.rows?.length ?? 0), 0);
+    const totalMismatch = devices.reduce(
+      (s, d) => s + (d.rows?.filter(r =>
+        (r.Notes || '').toLowerCase().includes('does not satisfy')
+      ).length ?? 0), 0
+    );
+    const statItems = [
+      { v: devices.length,        l: 'Specifications' },
+      { v: offer_files.length,    l: 'Vendors' },
+      { v: totalParams,           l: 'Parameters' },
+      { v: totalMismatch,         l: 'Mismatches' },
+    ];
+    let sx = cx;
+    const statBlockW = (pageW - cx - 20) / statItems.length;
+    statItems.forEach(st => {
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(22);
+      doc.setTextColor(...C.orange);
+      doc.text(String(st.v), sx, 116);
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8);
+      doc.setTextColor(...C.mid);
+      doc.text(st.l, sx, 123);
+      sx += statBlockW;
+    });
+
+    // Light divider
+    doc.setDrawColor(...C.light);
+    doc.setLineWidth(0.4);
+    doc.line(cx, 129, pageW - 20, 129);
+
+    // Vendor list
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(7.5);
-    doc.setTextColor(...P.orange);
-    doc.text('VENDORS EVALUATED', cX + cW / 2, vListY, { align: 'center' });
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(8.5);
-    doc.setTextColor(180, 195, 225);
-    const vendorLine = offer_files.map(f => shortName(f)).join('   •   ');
-    const vendorLines = doc.splitTextToSize(vendorLine, cW - 40);
-    doc.text(vendorLines, cX + cW / 2, vListY + 8, { align: 'center' });
+    doc.setTextColor(...C.mid);
+    doc.text('VENDORS EVALUATED', cx, 138);
+    offer_files.forEach((f, i) => {
+      const col  = i % 2 === 0 ? cx : cx + (pageW - cx - 20) / 2;
+      const row  = 145 + Math.floor(i / 2) * 8;
+      doc.setFillColor(...C.light);
+      doc.roundedRect(col, row - 4.5, (pageW - cx - 24) / 2, 6.5, 1.5, 1.5, 'F');
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7);
+      doc.setTextColor(...C.ink);
+      doc.text(short(f, 44), col + 3, row);
+    });
 
-    // generated date at bottom of card
+    // Generated date
+    doc.setFont('helvetica', 'normal');
     doc.setFontSize(7.5);
-    doc.setTextColor(...P.gray);
-    doc.text(`Generated ${dateShort}`, cX + cW / 2, cY + cH - 8, { align: 'center' });
+    doc.setTextColor(...C.muted);
+    doc.text(`Generated: ${dateShort}`, cx, pageH - 14);
 
     // ════════════════════════════════════════════════════════════════════
     // PAGE 2 — EXECUTIVE SUMMARY
     // ════════════════════════════════════════════════════════════════════
     doc.addPage();
-    drawPageHeader('Executive Summary', 'Vendor compliance overview across all devices');
+    header('Executive Summary', 'Compliance overview — all devices and vendors');
+    let y = 26;
 
-    let sy = 30;
+    // ── Per-device score matrix ──────────────────────────────────────────
+    y = sectionHead('Compliance Score Matrix', y);
 
-    // Section heading
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(9);
-    doc.setTextColor(...P.dark);
-    doc.text('Average Compliance Score per Vendor', 14, sy);
-    sy += 6;
-
-    // Vendor score bars
-    const barAreaW = pageW - 28;
-    offer_files.forEach((vendor, vi) => {
-      const avg = avgVendorScore(vendor);
-      const sc  = scoreColor(avg);
-      const rowH = 14;
-      const rowY = sy + vi * rowH;
-
-      doc.setFillColor(vi % 2 === 0 ? 250 : 244, 248, 255);
-      doc.rect(14, rowY - 3, barAreaW, rowH, 'F');
-
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(7.5);
-      doc.setTextColor(...P.dark);
-      doc.text(shortName(vendor, 38), 17, rowY + 4.5);
-
-      const labelW = 85;
-      const trackX = 14 + labelW, trackW = barAreaW - labelW - 28;
-      drawBar(trackX, rowY, trackW, 7, avg, sc);
-
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(8.5);
-      doc.setTextColor(...sc);
-      doc.text(`${avg}%`, trackX + trackW + 5, rowY + 5.5);
+    const matrixHead = ['Vendor', ...devices.map(d => short(d.device_name, 28))];
+    if (devices.length > 1) matrixHead.push('Average');
+    const matrixBody = offer_files.map(vendor => {
+      const scores = devices.map(d => d.compliance_scores?.[vendor] ?? 0);
+      const avg    = Math.round(scores.reduce((a, b) => a + b, 0) / scores.length);
+      const row    = [short(vendor, 36), ...scores.map(s => `${s}%`)];
+      if (devices.length > 1) row.push(`${avg}%`);
+      return row;
     });
-
-    sy += offer_files.length * 14 + 12;
-
-    // Per-device recommendation table
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(9);
-    doc.setTextColor(...P.dark);
-    doc.text('Per-Device Recommendations', 14, sy);
-    sy += 4;
 
     autoTable(doc, {
-      head: [['Specification / Device', 'Recommended Vendor', 'Score', 'Parameters Compared']],
-      body: devices.map(d => [
-        shortName(d.device_name, 60),
-        shortName(d.recommended_vendor || '—', 40),
-        d.compliance_scores?.[d.recommended_vendor] !== undefined
-          ? `${d.compliance_scores[d.recommended_vendor]}%`
-          : '—',
-        d.rows?.length ?? 0,
-      ]),
-      startY: sy,
-      margin: { left: 14, right: 14 },
-      styles: { fontSize: 8, cellPadding: 3.5, textColor: [30, 35, 55] },
-      headStyles: {
-        fillColor: [...P.dark], textColor: [...P.white],
-        fontStyle: 'bold', fontSize: 8, cellPadding: 4,
+      head: [matrixHead],
+      body: matrixBody,
+      startY: y,
+      margin: { left: ML, right: MR },
+      styles: { fontSize: 8, cellPadding: 3.5, textColor: [...C.dark] },
+      headStyles: { fillColor: [...C.ink], textColor: [...C.white], fontStyle: 'bold', fontSize: 7.5, cellPadding: 4 },
+      columnStyles: { 0: { fontStyle: 'bold' } },
+      alternateRowStyles: { fillColor: [...C.bg] },
+      didParseCell(data) {
+        if (data.section !== 'body' || data.column.index === 0) return;
+        const v = parseInt(String(data.cell.raw));
+        if (!isNaN(v)) {
+          data.cell.styles.fontStyle = 'bold';
+          data.cell.styles.textColor = scoreColor(v);
+          data.cell.styles.halign    = 'center';
+        }
       },
+    });
+    y = doc.lastAutoTable.finalY + 10;
+
+    // ── Per-device recommendations ───────────────────────────────────────
+    y = sectionHead('Device Recommendations', y);
+
+    autoTable(doc, {
+      head: [['Device / Specification', 'Recommended Vendor', 'Score', 'Total Parameters', 'Mismatches']],
+      body: devices.map(d => {
+        const mismatch = (d.rows || []).filter(r =>
+          (d.columns || []).filter(c => c !== 'Parameter' && c !== 'Notes' && c !== 'Specification')
+            .some(v => r[`${v}_status`] === 'DOES NOT SATISFY')
+        ).length;
+        return [
+          short(d.device_name, 50),
+          short(d.recommended_vendor || '—', 36),
+          d.compliance_scores?.[d.recommended_vendor] !== undefined
+            ? `${d.compliance_scores[d.recommended_vendor]}%` : '—',
+          d.rows?.length ?? 0,
+          mismatch,
+        ];
+      }),
+      startY: y,
+      margin: { left: ML, right: MR },
+      styles: { fontSize: 8, cellPadding: 3.5, textColor: [...C.dark] },
+      headStyles: { fillColor: [...C.ink], textColor: [...C.white], fontStyle: 'bold', fontSize: 7.5, cellPadding: 4 },
       columnStyles: {
         0: { fontStyle: 'bold' },
-        1: { textColor: [...P.green], fontStyle: 'bold' },
+        1: { textColor: [...C.green], fontStyle: 'bold' },
         2: { halign: 'center', fontStyle: 'bold' },
         3: { halign: 'center' },
+        4: { halign: 'center', textColor: [...C.red] },
       },
-      alternateRowStyles: { fillColor: [245, 248, 255] },
+      alternateRowStyles: { fillColor: [...C.bg] },
     });
+    y = doc.lastAutoTable.finalY + 10;
+
+    // ── Overall conclusion ───────────────────────────────────────────────
+    if (y + 30 > pageH - 16) { doc.addPage(); header('Executive Summary', 'Overall recommendation'); y = 26; }
+    y = sectionHead('Overall Recommendation', y);
+
+    const overallLines = doc.splitTextToSize(strip(overall_conclusion), contentW - 10);
+    const overallH     = overallLines.length * 5 + 14;
+    doc.setFillColor(...C.blueL);
+    doc.roundedRect(ML, y, contentW, overallH, 2, 2, 'F');
+    doc.setFillColor(...C.blue);
+    doc.rect(ML, y, 3, overallH, 'F');
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8.5);
+    doc.setTextColor(...C.ink);
+    doc.text(overallLines, ML + 8, y + 8);
 
     // ════════════════════════════════════════════════════════════════════
     // PER-DEVICE PAGES
     // ════════════════════════════════════════════════════════════════════
-    devices.forEach((device) => {
+    devices.forEach(device => {
       doc.addPage();
+      const specLabel = short(device.device_name, 60);
+      header(`Analysis: ${specLabel}`, 'Parameter-level compliance — specification vs. vendor offers');
+      y = 26;
 
-      const specLabel = shortName(device.device_name, 55);
-      drawPageHeader(
-        `Analysis: ${specLabel}`,
-        'Parameter-by-parameter specification compliance',
-      );
-
-      let dy = 30;
-
-      // ── Score cards ──────────────────────────────────────────────────
       const offerCols = (device.columns || []).filter(
         c => c !== 'Parameter' && c !== 'Notes' && c !== 'Specification',
       );
-
-      if (offerCols.length > 0) {
-        const maxCards = Math.min(offerCols.length, 10);
-        const scW = Math.min(
-          Math.floor((pageW - 28 - (maxCards - 1) * 5) / maxCards), 68,
-        );
-        const scH = 30;
-
-        offerCols.forEach((vendor, vi) => {
-          const score = device.compliance_scores?.[vendor] ?? 0;
-          const isRec = vendor === device.recommended_vendor;
-          const sc    = scoreColor(score);
-          const bgRGB = score >= 80 ? [230, 248, 237]
-                      : score >= 55 ? [255, 248, 225]
-                                    : [252, 232, 230];
-          const cx = 14 + vi * (scW + 5);
-
-          doc.setFillColor(...bgRGB);
-          doc.roundedRect(cx, dy, scW, scH, 2, 2, 'F');
-
-          if (isRec) {
-            doc.setFillColor(...P.green);
-            doc.roundedRect(cx, dy, scW, 3.5, 2, 2, 'F');
-            doc.rect(cx, dy + 1.5, scW, 2, 'F');
-          }
-
-          doc.setFont('helvetica', 'bold');
-          doc.setFontSize(14);
-          doc.setTextColor(...sc);
-          doc.text(`${score}%`, cx + scW / 2, dy + (isRec ? 14 : 11), { align: 'center' });
-
-          drawBar(cx + 4, dy + (isRec ? 18 : 15), scW - 8, 3, score, sc);
-
-          doc.setFont('helvetica', isRec ? 'bold' : 'normal');
-          doc.setFontSize(5.5);
-          doc.setTextColor(...P.dark);
-          doc.text(shortName(vendor, 22), cx + scW / 2, dy + scH - 4, { align: 'center' });
-
-          if (isRec) {
-            doc.setFont('helvetica', 'bold');
-            doc.setFontSize(5);
-            doc.setTextColor(...P.white);
-            doc.text('RECOMMENDED', cx + scW / 2, dy + 2.8, { align: 'center' });
-          }
-        });
-        dy += scH + 7;
-      }
-
-      // ── Comparison table ─────────────────────────────────────────────
       const { columns = [], rows = [] } = device;
+
+      // ── Vendor score summary bar ────────────────────────────────────
+      y = sectionHead('Vendor Scores', y);
+      const scoreRowH = 10;
+      offerCols.forEach((vendor, vi) => {
+        const score = device.compliance_scores?.[vendor] ?? 0;
+        const isRec = vendor === device.recommended_vendor;
+        const sc    = scoreColor(score);
+        const ry    = y + vi * scoreRowH;
+
+        if (vi % 2 === 0) { doc.setFillColor(...C.bg); doc.rect(ML, ry - 1.5, contentW, scoreRowH, 'F'); }
+
+        doc.setFont('helvetica', isRec ? 'bold' : 'normal');
+        doc.setFontSize(7.5);
+        doc.setTextColor(...C.dark);
+        const label = short(vendor, 38) + (isRec ? '  ★' : '');
+        doc.text(label, ML + 2, ry + 5);
+
+        const trackX = ML + 100, trackW = contentW - 115;
+        bar(trackX, ry + 1.5, trackW, 5, score, sc);
+
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(8);
+        doc.setTextColor(...sc);
+        doc.text(`${score}%`, trackX + trackW + 4, ry + 6);
+      });
+      y += offerCols.length * scoreRowH + 8;
+
+      // ── Parameter comparison table ──────────────────────────────────
+      if (y + 20 > pageH - 16) { doc.addPage(); header(`Analysis: ${specLabel}`, 'Parameter table'); y = 26; }
+      y = sectionHead('Parameter Comparison', y);
+
+      const usableW   = contentW;
+      const fixW      = { Parameter: 46, Specification: 42, Notes: 52 };
+      const nVendors  = Math.max(offerCols.length, 1);
+      const vendorColW = Math.max(
+        Math.floor((usableW - fixW.Parameter - fixW.Specification - fixW.Notes) / nVendors), 30
+      );
+
+      const colStyles = {};
+      columns.forEach((col, idx) => {
+        if (col === 'Parameter') {
+          colStyles[idx] = { cellWidth: fixW.Parameter, fontStyle: 'bold', textColor: [...C.ink] };
+        } else if (col === 'Specification') {
+          colStyles[idx] = { cellWidth: fixW.Specification, fillColor: [...C.blueL], textColor: [...C.blue], fontStyle: 'bold' };
+        } else if (col === 'Notes') {
+          colStyles[idx] = { cellWidth: fixW.Notes };
+        } else if (offerCols.includes(col)) {
+          colStyles[idx] = { cellWidth: vendorColW };
+        }
+      });
 
       const tableBody = rows.map(row =>
         columns.map(col => {
@@ -419,191 +482,187 @@ export default function App() {
             const fit    = row[`${col}_range_fit`];
             let cell = val;
             if (status) cell += `\n[${status}]`;
-            if (fit !== undefined) cell += `\n[Range: ${fit}%]`;
+            if (fit !== undefined) cell += `  (${fit}%)`;
             return cell;
           }
-          if (col === 'Notes') return stripEmoji(val);
+          if (col === 'Notes') return strip(val);
           return val;
-        }),
+        })
       );
-
-      // Calculate column widths dynamically
-      const usableW = pageW - 28;
-      const fixW = { Parameter: 44, Specification: 40, Notes: 54 };
-      const nVendors = Math.max(offerCols.length, 1);
-      const vendorColW = Math.max(
-        Math.floor(
-          (usableW - fixW.Parameter - fixW.Specification - fixW.Notes) / nVendors,
-        ), 32,
-      );
-
-      const colStyles = {};
-      columns.forEach((col, idx) => {
-        if (col === 'Parameter') {
-          colStyles[idx] = { cellWidth: fixW.Parameter, fontStyle: 'bold' };
-        } else if (col === 'Specification') {
-          colStyles[idx] = {
-            cellWidth: fixW.Specification,
-            fillColor: [232, 242, 255],
-            textColor: [29, 78, 216],
-            fontStyle: 'bold',
-          };
-        } else if (col === 'Notes') {
-          colStyles[idx] = { cellWidth: fixW.Notes };
-        } else if (offerCols.includes(col)) {
-          colStyles[idx] = { cellWidth: vendorColW };
-        }
-      });
 
       autoTable(doc, {
-        head: [columns],
-        body: tableBody,
-        startY: dy,
-        margin: { left: 14, right: 14 },
-        styles: {
+        head:     [columns.map(c => offerCols.includes(c) ? short(c, 22) : c)],
+        body:     tableBody,
+        startY:   y,
+        margin:   { left: ML, right: MR },
+        styles:   {
           fontSize: 6.5, cellPadding: 2.5,
           overflow: 'linebreak', valign: 'top',
-          textColor: [30, 35, 55],
-          lineColor: [...P.border], lineWidth: 0.2,
+          textColor: [...C.dark],
+          lineColor: [...C.light], lineWidth: 0.15,
         },
         headStyles: {
-          fillColor: [...P.dark], textColor: [...P.white],
+          fillColor: [...C.ink], textColor: [...C.white],
           fontStyle: 'bold', fontSize: 7, cellPadding: 3,
         },
         columnStyles: colStyles,
-        alternateRowStyles: { fillColor: [248, 250, 255] },
+        alternateRowStyles: { fillColor: [...C.bg] },
         didParseCell(data) {
           const col = columns[data.column.index];
           const t   = String(data.cell.raw || '');
           if (offerCols.includes(col) && data.section === 'body') {
-            if      (t.includes('[SATISFIES]'))         { data.cell.styles.textColor = [22, 101, 52]; }
-            else if (t.includes('[DOES NOT SATISFY]'))  { data.cell.styles.textColor = [153, 27, 27]; data.cell.styles.fontStyle = 'bold'; }
-            else if (t.includes('[NOT SPECIFIED]'))      { data.cell.styles.textColor = [107, 114, 128]; }
-            else if (t.includes('[INFORMATIONAL]'))      { data.cell.styles.textColor = [29, 78, 216]; }
+            if      (t.includes('[SATISFIES]'))        { data.cell.styles.textColor = [...C.green]; }
+            else if (t.includes('[DOES NOT SATISFY]')) { data.cell.styles.textColor = [...C.red];  data.cell.styles.fontStyle = 'bold'; }
+            else if (t.includes('[NOT SPECIFIED]'))     { data.cell.styles.textColor = [...C.muted]; }
+            else if (t.includes('[INFORMATIONAL]'))     { data.cell.styles.textColor = [...C.blue]; }
           }
           if (col === 'Notes' && data.section === 'body') {
-            if      (t.includes('All vendors satisfy'))                                           { data.cell.styles.textColor = [22, 101, 52]; }
-            else if (t.includes('Does not satisfy') || t.includes('DOES NOT SATISFY'))           { data.cell.styles.textColor = [153, 27, 27]; data.cell.styles.fontStyle = 'bold'; }
-            else if (t.includes('Not provided') || t.includes('NOT SPECIFIED'))                  { data.cell.styles.textColor = [146, 64, 14]; }
-            else if (t.includes('No spec requirement') || t.includes('INFORMATIONAL'))           { data.cell.styles.textColor = [29, 78, 216]; }
+            if      (t.includes('All vendors satisfy'))  { data.cell.styles.textColor = [...C.green]; }
+            else if (t.includes('does not satisfy') || t.includes('DOES NOT SATISFY'))
+                                                         { data.cell.styles.textColor = [...C.red]; data.cell.styles.fontStyle = 'bold'; }
+            else if (t.includes('Not provided') || t.includes('NOT SPECIFIED'))
+                                                         { data.cell.styles.textColor = [...C.amber]; }
+            else if (t.includes('No spec requirement'))  { data.cell.styles.textColor = [...C.blue]; }
           }
         },
         showHead: 'everyPage',
-        didDrawPage() {
-          drawPageHeader(`Analysis: ${specLabel}`, 'continued');
-        },
+        didDrawPage() { header(`Analysis: ${specLabel}`, 'continued'); },
       });
 
-      let finalY = doc.lastAutoTable.finalY + 10;
-      if (finalY > pageH - 52) {
-        doc.addPage();
-        drawPageHeader(`Analysis: ${specLabel}`, 'conclusion');
-        finalY = 30;
+      y = doc.lastAutoTable.finalY + 10;
+
+      // ── Pros / Cons table ───────────────────────────────────────────
+      const hasProscons = offerCols.some(v => device.pros?.[v]?.length || device.cons?.[v]?.length);
+      if (hasProscons) {
+        if (y + 30 > pageH - 16) { doc.addPage(); header(`Analysis: ${specLabel}`, 'vendor analysis'); y = 26; }
+        y = sectionHead('Vendor Analysis — Strengths & Discrepancies', y);
+
+        const pcHead = ['Vendor', 'Compliant Parameters', 'Discrepancies'];
+        const pcBody = offerCols.map(vendor => [
+          short(vendor, 36),
+          (device.pros?.[vendor] || []).join('\n') || '—',
+          (device.cons?.[vendor] || []).join('\n') || '—',
+        ]);
+
+        autoTable(doc, {
+          head: [pcHead],
+          body: pcBody,
+          startY: y,
+          margin: { left: ML, right: MR },
+          styles: { fontSize: 7, cellPadding: 3, overflow: 'linebreak', valign: 'top', textColor: [...C.dark], lineColor: [...C.light], lineWidth: 0.15 },
+          headStyles: { fillColor: [...C.ink], textColor: [...C.white], fontStyle: 'bold', fontSize: 7.5, cellPadding: 3.5 },
+          columnStyles: {
+            0: { cellWidth: 55, fontStyle: 'bold' },
+            1: { textColor: [...C.green] },
+            2: { textColor: [...C.red] },
+          },
+          alternateRowStyles: { fillColor: [...C.bg] },
+          didDrawPage() { header(`Analysis: ${specLabel}`, 'vendor analysis — continued'); },
+        });
+        y = doc.lastAutoTable.finalY + 10;
       }
 
-      // ── Conclusion box ───────────────────────────────────────────────
-      const concLines = doc.splitTextToSize(device.conclusion || '', pageW - 52);
-      const concBoxH  = concLines.length * 5.2 + 20;
+      // ── Conclusion ──────────────────────────────────────────────────
+      if (y + 24 > pageH - 16) { doc.addPage(); header(`Analysis: ${specLabel}`, 'conclusion'); y = 26; }
+      y = sectionHead('Analysis Conclusion', y);
 
-      doc.setFillColor(255, 246, 235);
-      doc.roundedRect(14, finalY, pageW - 28, concBoxH, 3, 3, 'F');
-      doc.setFillColor(...P.orange);
-      doc.rect(14, finalY, 4, concBoxH, 'F');
-      doc.setFillColor(...P.orange);
-      doc.rect(14, finalY, pageW - 28, 0.5, 'F');
-
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(7.5);
-      doc.setTextColor(...P.orange);
-      doc.text('ANALYSIS CONCLUSION', 22, finalY + 7);
-
+      const concLines = doc.splitTextToSize(strip(device.conclusion || ''), contentW - 10);
+      const concH     = concLines.length * 5 + 14;
+      doc.setFillColor(...C.orangeL);
+      doc.roundedRect(ML, y, contentW, concH, 2, 2, 'F');
+      doc.setFillColor(...C.orange);
+      doc.rect(ML, y, 3, concH, 'F');
       doc.setFont('helvetica', 'normal');
-      doc.setFontSize(8);
-      doc.setTextColor(55, 45, 30);
-      doc.text(concLines, 22, finalY + 14);
+      doc.setFontSize(8.5);
+      doc.setTextColor(...C.ink);
+      doc.text(concLines, ML + 8, y + 8);
 
       if (device.recommended_vendor) {
-        doc.setFont('helvetica', 'bold');
-        doc.setFontSize(7.5);
-        doc.setTextColor(...P.green);
-        doc.text(
-          `Recommended: ${shortName(device.recommended_vendor, 40)}`,
-          22, finalY + concBoxH - 5,
-        );
+        const recY = y + concH + 5;
+        if (recY + 8 < pageH - 16) {
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(8);
+          doc.setTextColor(...C.green);
+          doc.text(`Recommended: ${short(device.recommended_vendor, 50)}`, ML, recY + 5);
+        }
       }
     });
 
     // ════════════════════════════════════════════════════════════════════
-    // FINAL PAGE — OVERALL RECOMMENDATION
+    // LAST PAGE — FINAL SCORES & OVERALL
     // ════════════════════════════════════════════════════════════════════
     doc.addPage();
-    drawPageHeader(
-      'Overall Procurement Recommendation',
-      'Strategic vendor selection summary',
-    );
+    header('Overall Procurement Recommendation', 'Final vendor ranking and strategic summary');
+    y = 26;
 
-    let oy = 30;
+    y = sectionHead('Final Compliance Rankings', y);
 
-    // Overall conclusion block
-    const overallLines = doc.splitTextToSize(overall_conclusion, pageW - 50);
-    const overallBoxH  = overallLines.length * 5.5 + 22;
-
-    doc.setFillColor(232, 243, 255);
-    doc.roundedRect(14, oy, pageW - 28, overallBoxH, 3, 3, 'F');
-    doc.setFillColor(...P.blue);
-    doc.rect(14, oy, 5, overallBoxH, 'F');
-
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(8);
-    doc.setTextColor(...P.blue);
-    doc.text('OVERALL RECOMMENDATION', 24, oy + 8);
-
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(8.5);
-    doc.setTextColor(30, 45, 80);
-    doc.text(overallLines, 24, oy + 16);
-
-    oy += overallBoxH + 14;
-
-    // Final score bars for all vendors
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(9);
-    doc.setTextColor(...P.dark);
-    doc.text('Final Vendor Compliance Scores', 14, oy);
-    oy += 6;
-
-    const finalBarW = pageW - 28;
-    offer_files.forEach((vendor, vi) => {
-      const avg = avgVendorScore(vendor);
-      const sc  = scoreColor(avg);
-      const rowH = 15;
-      const rowY = oy + vi * rowH;
-
-      doc.setFillColor(vi % 2 === 0 ? 248 : 242, 249, 255);
-      doc.rect(14, rowY - 3.5, finalBarW, rowH, 'F');
-
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(8);
-      doc.setTextColor(...P.dark);
-      doc.text(shortName(vendor, 45), 17, rowY + 4);
-
-      const lW = 90, tX = 14 + lW, tW = finalBarW - lW - 28;
-      drawBar(tX, rowY, tW, 8, avg, sc);
-
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(9.5);
-      doc.setTextColor(...sc);
-      doc.text(`${avg}%`, tX + tW + 6, rowY + 5.5);
+    autoTable(doc, {
+      head: [['Rank', 'Vendor', 'Average Score', ...devices.map(d => short(d.device_name, 24)), 'Recommended For']],
+      body: offer_files
+        .map(v => ({ v, avg: avgScore(v) }))
+        .sort((a, b) => b.avg - a.avg)
+        .map(({ v, avg }, ri) => [
+          ri + 1,
+          short(v, 38),
+          `${avg}%`,
+          ...devices.map(d => `${d.compliance_scores?.[v] ?? 0}%`),
+          devices
+            .filter(d => d.recommended_vendor === v)
+            .map(d => short(d.device_name, 18))
+            .join(', ') || '—',
+        ]),
+      startY: y,
+      margin: { left: ML, right: MR },
+      styles: { fontSize: 8, cellPadding: 3.5, textColor: [...C.dark], lineColor: [...C.light], lineWidth: 0.15 },
+      headStyles: { fillColor: [...C.ink], textColor: [...C.white], fontStyle: 'bold', fontSize: 7.5, cellPadding: 4 },
+      columnStyles: {
+        0: { cellWidth: 12, halign: 'center', fontStyle: 'bold' },
+        1: { fontStyle: 'bold' },
+        2: { halign: 'center', fontStyle: 'bold' },
+      },
+      alternateRowStyles: { fillColor: [...C.bg] },
+      didParseCell(data) {
+        if (data.section !== 'body') return;
+        const col = data.column.index;
+        if (col === 2) {
+          const v = parseInt(String(data.cell.raw));
+          if (!isNaN(v)) data.cell.styles.textColor = scoreColor(v);
+        }
+        if (col >= 3 && col < 3 + devices.length) {
+          const v = parseInt(String(data.cell.raw));
+          if (!isNaN(v)) { data.cell.styles.textColor = scoreColor(v); data.cell.styles.halign = 'center'; }
+        }
+        if (col === 0 && data.row.index === 0) {
+          data.cell.styles.textColor = [...C.orange];
+          data.cell.styles.fontSize  = 10;
+        }
+      },
     });
 
-    // ── Stamp footers on all pages ───────────────────────────────────────
+    y = doc.lastAutoTable.finalY + 12;
+
+    y = sectionHead('Strategic Recommendation', y);
+    const finalLines = doc.splitTextToSize(strip(overall_conclusion), contentW - 10);
+    const finalH     = finalLines.length * 5.2 + 14;
+    if (y + finalH > pageH - 16) { doc.addPage(); header('Overall Procurement Recommendation', 'continued'); y = 26; }
+    doc.setFillColor(...C.blueL);
+    doc.roundedRect(ML, y, contentW, finalH, 2, 2, 'F');
+    doc.setFillColor(...C.blue);
+    doc.rect(ML, y, 3, finalH, 'F');
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8.5);
+    doc.setTextColor(...C.ink);
+    doc.text(finalLines, ML + 8, y + 8);
+
+    // ── Stamp footer on every page except cover ──────────────────────────
     const totalPages = doc.internal.getNumberOfPages();
-    for (let i = 2; i <= totalPages; i++) {   // skip cover (page 1)
+    for (let i = 2; i <= totalPages; i++) {
       doc.setPage(i);
-      drawPageFooter(i, totalPages);
+      footer(i, totalPages);
     }
 
-    doc.save(`audit-report-${dateISO}.pdf`);
+    doc.save(`compliance-audit-${dateISO}.pdf`);
   };
 
   // ── Derived stats ────────────────────────────────────────────────────
@@ -744,22 +803,44 @@ export default function App() {
                   label="Mismatches" value={totalMismatches}                  color="red"    />
               </div>
 
-              {/* Download button */}
-              <button
-                onClick={handleDownloadPDF}
-                className="flex items-center gap-2.5 px-5 py-2.5 rounded-xl
-                  bg-[#0D1117] hover:bg-slate-800 active:scale-95 text-white
-                  font-semibold text-[13px] shadow-lg transition-all"
-              >
-                <Download className="w-4 h-4" />
-                Download PDF Report
-              </button>
+              {/* Action buttons */}
+              <div className="flex items-center gap-2.5">
+                {lastPayload && (
+                  <button
+                    onClick={handleReanalyze}
+                    disabled={isAnalyzing}
+                    title="Re-run analysis with the same files (no re-upload needed)"
+                    className="flex items-center gap-2 px-4 py-2.5 rounded-xl
+                      border border-slate-200 bg-white hover:bg-slate-50
+                      active:scale-95 text-slate-700 font-semibold text-[13px]
+                      shadow-sm transition-all disabled:opacity-50 disabled:cursor-wait"
+                  >
+                    <RefreshCw className={`w-4 h-4 ${isAnalyzing ? 'animate-spin' : ''}`} />
+                    Re-Analyse
+                  </button>
+                )}
+                <button
+                  onClick={handleDownloadPDF}
+                  className="flex items-center gap-2.5 px-5 py-2.5 rounded-xl
+                    bg-[#0D1117] hover:bg-slate-800 active:scale-95 text-white
+                    font-semibold text-[13px] shadow-lg transition-all"
+                >
+                  <Download className="w-4 h-4" />
+                  Download PDF Report
+                </button>
+              </div>
             </div>
 
             {/* Device sections */}
             {result.devices?.map((device, idx) => (
               <DeviceSection key={device.device_name + idx} device={device} index={idx} />
             ))}
+
+            {/* Radar / score chart */}
+            <VendorRadarChart
+              devices={result.devices}
+              offerFiles={result.offer_files}
+            />
 
             {/* Overall conclusion */}
             <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">

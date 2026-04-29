@@ -88,7 +88,10 @@ def sanitise_text(text: str) -> str:
 # Missing Value Detection  (shared by all compliance functions)
 # -----------------------------------------------------------------------
 
-_MISSING_TOKENS = {"—", "-", "n/a", "na", "none", "null", "not specified", "tbd", ""}
+_MISSING_TOKENS = {"—", "-", "n/a", "na", "null", "not specified", "tbd", ""}
+# NOTE: "none" is intentionally NOT in this set.
+# In a specification context, "NONE" is a valid requirement (e.g. "Analog Inputs: NONE").
+# We only treat the above tokens as truly absent values.
 
 def _is_missing(val: str) -> bool:
     """Returns True if the value is empty, N/A, or a placeholder dash."""
@@ -122,8 +125,12 @@ _EXTRACT_SKIP = """\
 _EXTRACT_RULES = """\
 1. Extract EVERY genuine technical parameter you find. Do NOT skip measurements or specs.
 2. Each parameter is a separate entry. Do NOT group multiple specs into one entry.
-3. If a value is missing or unclear, write "N/A" as the value.
-4. Output ONLY valid JSON. No prose. No markdown. No extra text.\
+3. If a value is missing or genuinely unclear, write "N/A" as the value.
+4. Output ONLY valid JSON. No prose. No markdown. No extra text.
+5. "By Vendor" IS a valid specification value — it means the spec defers the exact value to the vendor. ALWAYS extract parameters with "By Vendor" values.
+6. "NONE" IS a valid specification value — it means the requirement is explicitly zero or none (e.g. no analog inputs, no accessories). ALWAYS extract these.
+7. "YES" and "NO" ARE valid binary specification values. ALWAYS extract them.
+8. In a spec datasheet table, extract EVERY row — even rows whose values are YES, NO, NONE, PERPENDICULAR, MULTIWAVE, or other short categorical values.\
 """
 
 _EXTRACT_FORMAT = """\
@@ -135,7 +142,7 @@ _EXTRACT_FORMAT = """\
 }}\
 """
 
-# Generic extraction (used for spec documents)
+# Generic extraction (kept for legacy /api/analyze)
 extract_prompt = PromptTemplate(
     template="""<|begin_of_text|><|start_header_id|>system<|end_header_id|>
 You are a forensic technical auditor. Extract ONLY engineering and technical parameters.
@@ -161,6 +168,54 @@ CONTENT:
 <|eot_id|><|start_header_id|>assistant<|end_header_id|>""".format(
         param_types=_EXTRACT_PARAM_TYPES,
         skip_types=_EXTRACT_SKIP,
+        rules=_EXTRACT_RULES,
+        fmt=_EXTRACT_FORMAT,
+    ),
+    input_variables=["document", "filename"],
+)
+
+# Spec-document extraction — used when extracting requirements from a spec sheet.
+# More aggressive than the generic prompt: treats every row in a "TECHNICAL
+# SPECIFICATION" table as a parameter, and explicitly preserves YES/NO/NONE/By Vendor.
+spec_extract_prompt = PromptTemplate(
+    template="""<|begin_of_text|><|start_header_id|>system<|end_header_id|>
+You are a forensic technical auditor reading a TECHNICAL SPECIFICATION document.
+This document defines REQUIREMENTS that vendor equipment must satisfy.
+Your job is to extract every requirement from the specification — these will become
+the rows of a compliance comparison table.
+
+EXTRACT ALL OF THE FOLLOWING:
+{param_types}
+
+CRITICAL — also extract these even though values look simple:
+- Any row in a "TECHNICAL SPECIFICATION" or datasheet table, regardless of value
+- Parameters whose value is "YES" or "NO" (these are binary requirements)
+- Parameters whose value is "NONE" (this means the spec requires zero of this item)
+- Parameters whose value is "By Vendor" (this means the vendor must propose the value)
+- Parameters whose value is "Perpendicular", "Multiwave", "Flange mount", etc.
+- Ranges like "600-800 degrees C", "950-1200 degrees C" — keep the full range text
+- All site data, furnace characteristics, and general specification fields
+
+SKIP:
+- File names, document numbers, revision letters, sheet names
+- Dates, page numbers, company names, addresses, contact info
+- Pure section headings with no value (e.g. "GENERAL REQUIREMENTS" alone)
+- "Prepared by", "Approved by", "Customer", "Project" admin fields
+
+RULES:
+{rules}
+
+REQUIRED FORMAT:
+{fmt}
+
+<|eot_id|><|start_header_id|>user<|end_header_id|>
+FILE: {{filename}}
+
+CONTENT:
+{{document}}
+
+<|eot_id|><|start_header_id|>assistant<|end_header_id|>""".format(
+        param_types=_EXTRACT_PARAM_TYPES,
         rules=_EXTRACT_RULES,
         fmt=_EXTRACT_FORMAT,
     ),
@@ -383,15 +438,20 @@ def _extract_from_chunk(
     filename: str,
     retries: int = EXTRACT_RETRIES,
     device_hint: Optional[str] = None,
+    is_spec: bool = False,
 ) -> List[Dict[str, str]]:
     """Extract parameters from a single text chunk with retry.
 
-    When device_hint is provided the device-scoped prompt is used so the LLM
-    focuses only on the section of the document that matches that device.
+    is_spec=True  → uses spec_extract_prompt (aggressive, preserves YES/NO/NONE/By Vendor)
+    device_hint   → uses device_extract_prompt (scoped to one device in a multi-device offer)
+    default       → uses generic extract_prompt
     """
     if device_hint:
         chain       = device_extract_prompt | llm
         invoke_args = {"document": chunk, "filename": filename, "device_hint": device_hint}
+    elif is_spec:
+        chain       = spec_extract_prompt | llm
+        invoke_args = {"document": chunk, "filename": filename}
     else:
         chain       = extract_prompt | llm
         invoke_args = {"document": chunk, "filename": filename}
@@ -420,6 +480,7 @@ def extract_parameters(
     doc: dict,
     retries: int = EXTRACT_RETRIES,
     device_hint: Optional[str] = None,
+    is_spec: bool = False,
 ) -> List[Dict[str, str]]:
     """
     Extract all technical parameters from a document.
@@ -428,13 +489,13 @@ def extract_parameters(
     never sees a truncated context window. Parameters from all chunks are
     merged; duplicates (same name, case-insensitive) are dropped.
 
-    device_hint: when set (e.g. "RE001"), the device-scoped prompt is used
-    so the LLM extracts only the parameters for that specific device or the
-    closest match found in the document.
+    is_spec=True   : use the spec-optimised prompt (preserves YES/NO/NONE/By Vendor).
+    device_hint    : when set (e.g. "RE001"), the device-scoped prompt is used
+                     so the LLM extracts only the parameters for that specific device.
     """
     cleaned = sanitise_text(doc["content"])
-    hint_tag = f" [targeting '{device_hint}']" if device_hint else ""
-    print(f"\n  📝 '{doc['filename']}'{hint_tag} — {len(cleaned)} chars total")
+    mode_tag = f" [targeting '{device_hint}']" if device_hint else (" [SPEC mode]" if is_spec else "")
+    print(f"\n  📝 '{doc['filename']}'{mode_tag} — {len(cleaned)} chars total")
 
     chunks = _split_into_chunks(cleaned)
     if len(chunks) > 1:
@@ -450,7 +511,8 @@ def extract_parameters(
             else doc["filename"]
         )
         print(f"  🔍 Extracting chunk {i}/{len(chunks)} ({len(chunk)} chars)…")
-        params = _extract_from_chunk(chunk, label, retries, device_hint=device_hint)
+        params = _extract_from_chunk(chunk, label, retries,
+                                     device_hint=device_hint, is_spec=is_spec)
 
         added = 0
         for p in params:
@@ -735,6 +797,11 @@ def _rule_check_compliance(spec_val: str, vendor_val: str) -> Optional[str]:
     # Exact string match (case-insensitive, normalised whitespace)
     s_norm = re.sub(r'\s+', ' ', s.lower())
     v_norm = re.sub(r'\s+', ' ', v.lower())
+
+    # "By Vendor" spec value — the spec defers the choice to the vendor.
+    # Any concrete vendor value satisfies this; absence does not.
+    if "by vendor" in s_norm or s_norm.strip() == "vendor":
+        return SATISFIES
     if s_norm == v_norm:
         return SATISFIES
 
@@ -967,34 +1034,38 @@ def build_comparison_table_multi(
     offer_files:         List[str],
 ) -> tuple:
     """
-    Builds a comparison table for one device in the multi-device flow.
+    Builds a spec-driven comparison table for one device.
 
     Columns: ["Parameter", "Specification"] + offer_files + ["Notes"]
 
-    The spec filename is NOT in the columns — its values appear in the
-    "Specification" column. {vendor}_status fields are added by
-    check_all_compliance() after this function returns.
+    Row order and membership come exclusively from the specification document.
+    Vendor offer documents are only used to look up values for each spec
+    parameter — they never add new rows. This ensures the table reflects
+    what the specification requires, not what vendors happen to offer.
+
+    {vendor}_status fields are added by check_all_compliance() after this
+    function returns.
     """
     spec_filename = spec_doc["filename"]
+    spec_params   = extracted_data.get(spec_filename, [])
+    print(f"  📋 Spec '{spec_filename}': {len(spec_params)} extracted parameters → {len(spec_params)} table rows")
 
-    # Collect canonical parameter list
+    # ── Canonical parameter list built from SPEC ONLY ─────────────────────
+    # Vendor offer parameters are never added as rows; they are only used as
+    # lookup sources when filling in vendor columns.
     canonical_seen:   set        = set()
     canonical_params: List[str] = []
 
-    for doc in all_docs_for_device:
-        for p in extracted_data.get(doc["filename"], []):
-            original  = p["name"].strip()
-            canonical = name_mapping.get(original, original)
-            key       = canonical.lower()
-            if key not in canonical_seen:
-                canonical_params.append(canonical)
-                canonical_seen.add(key)
+    for p in spec_params:
+        original  = p["name"].strip()
+        canonical = name_mapping.get(original, original)
+        key       = canonical.lower()
+        if key not in canonical_seen:
+            canonical_params.append(canonical)
+            canonical_seen.add(key)
 
     columns = ["Parameter", "Specification"] + offer_files + ["Notes"]
     rows: List[Dict[str, str]] = []
-
-    spec_params = extracted_data.get(spec_filename, [])
-    print(f"  📋 Spec '{spec_filename}': {len(spec_params)} extracted parameters")
 
     def _lookup_value(params: List[Dict[str, str]], canonical: str) -> str:
         """
@@ -1402,9 +1473,9 @@ def analyze_multi_device(specs: List[dict], offers: List[dict]) -> dict:
         device_hint = os.path.splitext(spec_doc["filename"])[0]
         print(f"  🎯 Device hint: '{device_hint}'")
 
-        # Extract spec parameters (no device hint — it IS the spec)
+        # Extract spec parameters using the spec-optimised prompt
         print(f"\n📄 Extracting spec: {spec_doc['filename']}")
-        spec_extracted = extract_parameters(spec_doc)
+        spec_extracted = extract_parameters(spec_doc, is_spec=True)
 
         # Extract vendor offers scoped to this device
         print(f"\n📄 Extracting vendor offers for '{device_hint}'...")
@@ -1453,15 +1524,19 @@ def analyze_multi_device(specs: List[dict], offers: List[dict]) -> dict:
         for row in rows:
             row["Notes"] = generate_compliance_notes(row, offer_files)
 
-        # Drop rows where every data column is empty — covers:
-        #   (a) spec mentioned but no vendor offers it
-        #   (b) completely empty rows (spec "—" AND all vendors "—")
+        # Drop rows where BOTH the spec value AND all vendor values are
+        # missing — these are genuinely empty rows that add no information.
+        # Rows where the spec has a requirement but vendors are silent are
+        # kept (they show as NOT SPECIFIED, which is meaningful gap data).
         before = len(rows)
         rows = [
             row for row in rows
-            if any(not _is_missing(row.get(v, "—")) for v in offer_files)
+            if not (
+                _is_missing(row.get("Specification", "—")) and
+                all(_is_missing(row.get(v, "—")) for v in offer_files)
+            )
         ]
-        print(f"✅ Compliance done — removed {before - len(rows)} empty rows "
+        print(f"✅ Compliance done — removed {before - len(rows)} fully-empty rows "
               f"({len(rows)} rows remaining).")
 
         # Generate per-device conclusion + scores + pros/cons

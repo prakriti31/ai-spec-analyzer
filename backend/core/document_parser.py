@@ -113,6 +113,26 @@ def _parse_csv(path: str) -> str:
     return raw_text
 
 
+def _clean_cell_value(key: str, value: str) -> str:
+    """
+    Fix pdfplumber's tendency to repeat the key text at the start of the value.
+
+    Example raw output:
+      "Max Operating Zone Temperature: Max Operating Zone Temperature: 1200 °C"
+    Becomes:
+      "Max Operating Zone Temperature: 1200 °C"
+    """
+    if not key or not value:
+        return value
+    key_s = key.strip()
+    val_s = value.strip()
+    if val_s.lower().startswith(key_s.lower()):
+        tail = val_s[len(key_s):].lstrip(":").lstrip(";").strip()
+        if tail:          # only clean if something meaningful remains
+            return tail
+    return value
+
+
 def _parse_pdf(path: str) -> str:
     """
     Parse a PDF using pdfplumber.  For each page, structured table rows are
@@ -127,7 +147,8 @@ def _parse_pdf(path: str) -> str:
 
         with pdfplumber.open(path) as pdf:
             for page in pdf.pages:
-                page_lines: list = []
+                page_lines:    list = []
+                table_strings: set  = set()   # deduplicate against plain text
 
                 # 1. Structured table extraction — best for spec sheets
                 try:
@@ -143,11 +164,17 @@ def _parse_pdf(path: str) -> str:
                             if c is not None and str(c).strip()
                         ]
                         if len(cells) == 2:
-                            page_lines.append(f"{cells[0]}: {cells[1]}")
+                            value   = _clean_cell_value(cells[0], cells[1])
+                            line    = f"{cells[0]}: {value}"
+                            page_lines.append(line)
+                            table_strings.add(cells[0].lower())
+                            table_strings.add(value.lower())
                         elif len(cells) > 2:
-                            page_lines.append(
-                                f"{cells[0]}: {'  |  '.join(cells[1:])}"
-                            )
+                            key   = cells[0]
+                            value = _clean_cell_value(key, "  |  ".join(cells[1:]))
+                            line  = f"{key}: {value}"
+                            page_lines.append(line)
+                            table_strings.add(key.lower())
                         elif cells:
                             page_lines.append(cells[0])
 
@@ -162,10 +189,12 @@ def _parse_pdf(path: str) -> str:
                         # No tables found on this page — use full text
                         page_lines.append(text.strip())
                     else:
-                        # Tables already captured; add non-blank, non-page-number lines
+                        # Add lines that are NOT already captured by table extraction
                         for line in text.splitlines():
                             line = line.strip()
-                            if line and not line.isdigit():
+                            if (line
+                                    and not line.isdigit()
+                                    and line.lower() not in table_strings):
                                 page_lines.append(line)
 
                 if page_lines:

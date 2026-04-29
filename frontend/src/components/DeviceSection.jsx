@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ChevronDown, ChevronUp, Award, CheckCircle2, XCircle, AlertCircle, TrendingUp } from 'lucide-react';
+import { ChevronDown, ChevronUp, Award, CheckCircle2, XCircle, AlertCircle, TrendingUp, Flag, ShieldAlert } from 'lucide-react';
 import ComparisonTable from './ComparisonTable';
 
 // ── Score tier helpers ─────────────────────────────────────────────────
@@ -38,7 +38,7 @@ function ScoreRing({ score, size = 56 }) {
 }
 
 // ── Vendor compliance card ─────────────────────────────────────────────
-function VendorScoreCard({ vendor, score, isRecommended }) {
+function VendorScoreCard({ vendor, score, isRecommended, criticalFail }) {
   const tier = scoreTier(score);
   const t    = TIER_STYLES[tier];
   const shortName = vendor.replace(/\.[^/.]+$/, '');
@@ -46,14 +46,24 @@ function VendorScoreCard({ vendor, score, isRecommended }) {
   return (
     <div className={`relative border rounded-xl p-4 min-w-[160px]
       transition-all hover:shadow-md ${t.card}
-      ${isRecommended ? `ring-2 ring-offset-2 ${t.ring}` : ''}`}>
+      ${isRecommended ? `ring-2 ring-offset-2 ${t.ring}` : ''}
+      ${criticalFail  ? 'ring-2 ring-offset-2 ring-red-500 border-red-300' : ''}`}>
 
-      {isRecommended && (
+      {isRecommended && !criticalFail && (
         <div className="absolute -top-2.5 left-1/2 -translate-x-1/2 whitespace-nowrap
           flex items-center gap-1 bg-emerald-500 text-white text-[9px] font-bold
           px-2.5 py-0.5 rounded-full shadow-sm">
           <Award className="w-2.5 h-2.5" />
           BEST MATCH
+        </div>
+      )}
+
+      {criticalFail && (
+        <div className="absolute -top-2.5 left-1/2 -translate-x-1/2 whitespace-nowrap
+          flex items-center gap-1 bg-red-600 text-white text-[9px] font-bold
+          px-2.5 py-0.5 rounded-full shadow-sm">
+          <ShieldAlert className="w-2.5 h-2.5" />
+          CRITICAL FAIL
         </div>
       )}
 
@@ -70,7 +80,7 @@ function VendorScoreCard({ vendor, score, isRecommended }) {
           </p>
           <p className="text-[10px] text-slate-400 mt-0.5">compliance</p>
           <div className="w-full bg-white/70 rounded-full h-1 mt-1.5">
-            <div className={`h-1 rounded-full transition-all ${t.bar}`}
+            <div className={`h-1 rounded-full transition-all ${criticalFail ? 'bg-red-500' : t.bar}`}
               style={{ width: `${Math.min(score, 100)}%` }} />
           </div>
         </div>
@@ -154,7 +164,8 @@ function MiniStat({ icon, value, label, color }) {
 
 // ── Main DeviceSection ─────────────────────────────────────────────────
 export default function DeviceSection({ device, index }) {
-  const [expanded, setExpanded] = useState(true);
+  const [expanded,       setExpanded]       = useState(true);
+  const [mandatoryParams, setMandatoryParams] = useState(new Set());
 
   const {
     device_name, columns, rows, conclusion,
@@ -165,6 +176,35 @@ export default function DeviceSection({ device, index }) {
     c => c !== 'Parameter' && c !== 'Notes' && c !== 'Specification',
   );
 
+  const paramKey = columns?.[0] ?? 'Parameter';
+
+  // ── Toggle a parameter's mandatory status ─────────────────────────────
+  const handleToggleMandatory = (paramName) => {
+    setMandatoryParams(prev => {
+      const next = new Set(prev);
+      if (next.has(paramName)) next.delete(paramName);
+      else next.add(paramName);
+      return next;
+    });
+  };
+
+  // ── Per-vendor critical-fail detection ────────────────────────────────
+  // A vendor "critically fails" when it has DOES NOT SATISFY on any mandatory param.
+  const criticalFails = {};
+  offerCols.forEach(vendor => {
+    if (mandatoryParams.size === 0) {
+      criticalFails[vendor] = false;
+      return;
+    }
+    criticalFails[vendor] = (rows || []).some(row =>
+      mandatoryParams.has(row[paramKey] ?? '—') &&
+      row[`${vendor}_status`] === 'DOES NOT SATISFY'
+    );
+  });
+
+  const anyCriticalFail = Object.values(criticalFails).some(Boolean);
+
+  // ── Row counts for header ─────────────────────────────────────────────
   const hasStatusFields = offerCols.length > 0 &&
     (rows || []).some(r => r[`${offerCols[0]}_status`]);
 
@@ -206,16 +246,30 @@ export default function DeviceSection({ device, index }) {
             {shortDeviceName}
           </h2>
           <div className="flex flex-wrap items-center gap-3 mt-2">
-            <MiniStat icon="●" value={(rows || []).length} label="params"     color="slate" />
+            <MiniStat icon="●" value={(rows || []).length} label="params"      color="slate"  />
             <span className="text-slate-700 text-[10px]">·</span>
-            <MiniStat icon="✓" value={compliantCount}     label="compliant"  color="green"  />
-            <MiniStat icon="✗" value={mismatchCount}      label="mismatch"   color="red"    />
+            <MiniStat icon="✓" value={compliantCount}     label="compliant"   color="green"  />
+            <MiniStat icon="✗" value={mismatchCount}      label="mismatch"    color="red"    />
             <MiniStat icon="!" value={missingCount}        label="unspecified" color="yellow" />
+            {mandatoryParams.size > 0 && (
+              <>
+                <span className="text-slate-700 text-[10px]">·</span>
+                <MiniStat icon={<Flag className="w-3 h-3" />} value={mandatoryParams.size} label="mandatory" color="yellow" />
+              </>
+            )}
           </div>
         </div>
 
         <div className="flex items-center gap-3 shrink-0 ml-4">
-          {shortRecVendor && (
+          {anyCriticalFail && (
+            <div className="flex items-center gap-1.5 text-[11px]
+              bg-red-600/20 text-red-400 border border-red-600/30
+              px-3 py-1.5 rounded-full font-semibold">
+              <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+              Critical Fail
+            </div>
+          )}
+          {shortRecVendor && !anyCriticalFail && (
             <div className="hidden md:flex items-center gap-1.5 text-[11px]
               bg-emerald-600/20 text-emerald-400 border border-emerald-600/30
               px-3 py-1.5 rounded-full font-semibold max-w-[200px] truncate">
@@ -236,6 +290,25 @@ export default function DeviceSection({ device, index }) {
       {expanded && (
         <div className="divide-y divide-slate-100">
 
+          {/* Critical compliance alert banner */}
+          {anyCriticalFail && mandatoryParams.size > 0 && (
+            <div className="mx-6 mt-5 flex items-start gap-3 bg-red-50 border border-red-200
+              rounded-xl px-4 py-3.5">
+              <ShieldAlert className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
+              <div>
+                <p className="text-[13px] font-bold text-red-700">Critical compliance failure</p>
+                <p className="text-[12px] text-red-600 mt-0.5">
+                  {Object.entries(criticalFails)
+                    .filter(([, fail]) => fail)
+                    .map(([v]) => v.replace(/\.[^/.]+$/, ''))
+                    .join(', ')}{' '}
+                  {Object.values(criticalFails).filter(Boolean).length === 1 ? 'fails' : 'fail'} one
+                  or more mandatory parameters and {Object.values(criticalFails).filter(Boolean).length === 1 ? 'cannot' : 'cannot'} be recommended.
+                </p>
+              </div>
+            </div>
+          )}
+
           {/* Compliance scores */}
           <div className="px-6 py-5">
             <SectionLabel icon={<Award className="w-3.5 h-3.5" />}>
@@ -248,6 +321,7 @@ export default function DeviceSection({ device, index }) {
                   vendor={vendor}
                   score={compliance_scores?.[vendor] ?? 0}
                   isRecommended={vendor === recommended_vendor}
+                  criticalFail={criticalFails[vendor]}
                 />
               ))}
             </div>
@@ -255,12 +329,20 @@ export default function DeviceSection({ device, index }) {
 
           {/* Parameter table */}
           <div className="px-6 py-5">
-            <SectionLabel icon={<AlertCircle className="w-3.5 h-3.5" />}>
-              Parameter Comparison
-            </SectionLabel>
-            <div className="mt-3">
-              <ComparisonTable data={{ columns, rows }} offerFiles={offerCols} />
+            <div className="flex items-center justify-between mb-3">
+              <SectionLabel icon={<AlertCircle className="w-3.5 h-3.5" />}>
+                Parameter Comparison
+              </SectionLabel>
+              <span className="text-[11px] text-slate-400">
+                Click the <Flag className="w-2.5 h-2.5 inline text-orange-500" /> icon on any row to mark it mandatory
+              </span>
             </div>
+            <ComparisonTable
+              data={{ columns, rows }}
+              offerFiles={offerCols}
+              mandatoryParams={mandatoryParams}
+              onToggleMandatory={handleToggleMandatory}
+            />
           </div>
 
           {/* Vendor analysis cards */}
@@ -290,11 +372,18 @@ export default function DeviceSection({ device, index }) {
                 <span className="text-[12px] font-bold text-orange-700 uppercase tracking-wide">
                   Analysis Conclusion
                 </span>
-                {shortRecVendor && (
+                {shortRecVendor && !anyCriticalFail && (
                   <div className="flex items-center gap-1.5 bg-emerald-500 text-white
                     text-[11px] font-bold px-3 py-1 rounded-full shadow-sm">
                     <Award className="w-3 h-3" />
                     {shortRecVendor}
+                  </div>
+                )}
+                {anyCriticalFail && (
+                  <div className="flex items-center gap-1.5 bg-red-600 text-white
+                    text-[11px] font-bold px-3 py-1 rounded-full shadow-sm">
+                    <ShieldAlert className="w-3 h-3" />
+                    Critical Fail Detected
                   </div>
                 )}
               </div>

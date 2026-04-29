@@ -1,7 +1,8 @@
 {
   "permissions": {
     "allow": [
-      "Bash(python -m pip install pdfplumber)"
+      "Bash(python -m pip install pdfplumber)",
+      "Bash(npm run *)"
     ]
   }
 }
