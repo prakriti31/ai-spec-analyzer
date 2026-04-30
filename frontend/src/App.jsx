@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import { FileSearch, Layers, BarChart2, Download, AlertTriangle, CheckCircle, ChevronRight, Sparkles, RefreshCw } from 'lucide-react';
+import * as XLSX from 'xlsx';
+import { FileSearch, Layers, BarChart2, Download, AlertTriangle, CheckCircle, ChevronRight, Sparkles, RefreshCw, FileSpreadsheet } from 'lucide-react';
 import Navbar from './components/Navbar';
 import FileUploader from './components/FileUploader';
 import DeviceSection from './components/DeviceSection';
@@ -97,6 +98,84 @@ export default function App() {
       lastPayload.specs.length,
       lastPayload.offers.length,
     );
+  };
+
+  // ── Excel template export ────────────────────────────────────────────
+  const handleDownloadExcel = () => {
+    if (!result) return;
+
+    const { devices = [], offer_files = [] } = result;
+    const dateISO = new Date().toISOString().slice(0, 10);
+    const wb = XLSX.utils.book_new();
+
+    // Styles (only supported by xlsx-pro; SheetJS CE ignores them gracefully)
+    const headerStyle = { font: { bold: true, color: { rgb: 'FFFFFF' } }, fill: { fgColor: { rgb: '0D1117' } }, alignment: { horizontal: 'center' } };
+    const specStyle   = { font: { bold: true, color: { rgb: '1D4ED8' } }, fill: { fgColor: { rgb: 'DBEAFE' } } };
+    const fillStyle   = { fill: { fgColor: { rgb: 'FFFBEB' } }, alignment: { horizontal: 'left' } };
+
+    devices.forEach((device, di) => {
+      const offerCols = (device.columns || []).filter(
+        c => c !== 'Parameter' && c !== 'Notes' && c !== 'Specification',
+      );
+
+      // ── Build header row ───────────────────────────────────────────
+      const shortVendorName = f => (f || '').replace(/\.[^/.]+$/, '');
+      const headers = [
+        'Parameter',
+        'Specification (from spec doc)',
+        ...offerCols.map(v => shortVendorName(v)),
+        'Notes',
+      ];
+
+      // ── Build data rows ────────────────────────────────────────────
+      const dataRows = (device.rows || []).map(row => [
+        row['Parameter'] ?? '',
+        row['Specification'] ?? '',
+        ...offerCols.map(() => ''),   // leave vendor cells empty for manual entry
+        '',                            // leave Notes empty
+      ]);
+
+      // ── Assemble sheet ─────────────────────────────────────────────
+      const sheetData = [headers, ...dataRows];
+      const ws = XLSX.utils.aoa_to_sheet(sheetData);
+
+      // Column widths
+      const colWidths = [
+        { wch: 36 },                               // Parameter
+        { wch: 30 },                               // Specification
+        ...offerCols.map(() => ({ wch: 24 })),     // vendor columns
+        { wch: 40 },                               // Notes
+      ];
+      ws['!cols'] = colWidths;
+
+      // Freeze the header row and Parameter column
+      ws['!freeze'] = { xSplit: 1, ySplit: 1 };
+
+      // Sheet name: device name without extension, max 31 chars (Excel limit)
+      const sheetName = device.device_name
+        .replace(/\.[^/.]+$/, '')
+        .replace(/[\\/:*?[\]]/g, '_')
+        .slice(0, 31);
+
+      XLSX.utils.book_append_sheet(wb, ws, sheetName || `Device ${di + 1}`);
+    });
+
+    // ── Legend sheet ───────────────────────────────────────────────────
+    const legendData = [
+      ['Column', 'Instructions'],
+      ['Parameter', 'Auto-filled from specification document — do not edit'],
+      ['Specification (from spec doc)', 'Auto-filled from specification document — do not edit'],
+      ['Vendor columns (yellow)', 'Fill in the vendor\'s offered value for each parameter'],
+      ['Notes', 'Optional — add any remarks or clarifications'],
+      ['', ''],
+      ['Vendors to fill in', offer_files.map(f => f.replace(/\.[^/.]+$/, '')).join(', ')],
+      ['Generated', new Date().toLocaleString()],
+    ];
+    const legendWs = XLSX.utils.aoa_to_sheet(legendData);
+    legendWs['!cols'] = [{ wch: 36 }, { wch: 60 }];
+    XLSX.utils.book_append_sheet(wb, legendWs, 'Instructions');
+
+    XLSX.writeFile(wb, `compliance-template-${dateISO}.xlsx`);
   };
 
   // ── PDF export ───────────────────────────────────────────────────────
@@ -765,6 +844,21 @@ export default function App() {
                 ? 'Upload a specification file to begin'
                 : 'Add at least one vendor offer to proceed'}
             </p>
+          )}
+
+          {/* Excel template download — visible after analysis */}
+          {result && (
+            <button
+              onClick={handleDownloadExcel}
+              title="Download a pre-filled Excel template with Parameter and Specification columns ready — vendor cells left blank for manual entry"
+              className="flex items-center gap-2 px-5 py-2 rounded-xl
+                border border-emerald-200 bg-emerald-50 hover:bg-emerald-100
+                active:scale-95 text-emerald-700 font-semibold text-[13px]
+                shadow-sm transition-all"
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              Download Vendor Input Template (.xlsx)
+            </button>
           )}
         </div>
 

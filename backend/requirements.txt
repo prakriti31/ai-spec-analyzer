@@ -1,8 +1,26 @@
-fastapi==0.104.1
-uvicorn==0.24.0.post1
-python-multipart==0.0.6
-pandas==2.1.3
-PyMuPDF==1.23.6
-python-docx==1.1.0
-langchain==0.0.339
-fpdf2==2.7.6
+# ── Web Framework ─────────────────────────────────────────────────────────
+fastapi>=0.100.0
+uvicorn[standard]>=0.24.0
+python-multipart>=0.0.9
+
+# ── Data Validation ───────────────────────────────────────────────────────
+pydantic>=2.0.0
+
+# ── LangChain + Ollama ────────────────────────────────────────────────────
+langchain-ollama>=0.2.0
+langchain-core>=0.3.0
+langchain-community>=0.3.0
+
+# ── Document Parsing ──────────────────────────────────────────────────────
+pdfplumber>=0.10.0          # Primary PDF parser (table-aware)
+pypdf>=4.0.0                # Fallback PDF parser
+python-docx>=1.0.0          # .docx support
+openpyxl>=3.1.0             # .xlsx support
+chardet>=5.0.0              # Encoding detection for CSV/TXT files
+
+# ── PDF Report Generation (server-side, legacy) ───────────────────────────
+fpdf2>=2.7.0
+
+# ── Data Processing ───────────────────────────────────────────────────────
+pandas>=2.0.0
+numpy>=1.24.0

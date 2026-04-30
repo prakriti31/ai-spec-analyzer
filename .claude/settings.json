@@ -1,7 +1,14 @@
 {
   "permissions": {
     "allow": [
-      "Bash(npm install *)"
+      "Bash(npm install *)",
+      "Bash(backend/venv/Scripts/pip freeze *)",
+      "Bash(backend/venv/Scripts/pip list *)",
+      "Bash(backend/venv/Scripts/python -c \"from langchain_ollama import OllamaLLM; print\\('OK'\\)\")",
+      "Bash(backend/venv/Scripts/python -c \"import pdfplumber; print\\('OK'\\)\")",
+      "Bash(backend/venv/Scripts/python -c \"import chardet; print\\('chardet OK'\\)\")",
+      "Bash(backend/venv/Scripts/python -c \"import openpyxl; print\\('openpyxl OK'\\)\")",
+      "Bash(backend/venv/Scripts/python -c \"import multipart; print\\('multipart OK'\\)\")"
     ]
   }
 }
